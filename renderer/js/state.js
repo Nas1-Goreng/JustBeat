@@ -1,0 +1,1846 @@
+import { api, applyAccent, hexToRgb, isTrackId, maskEmail } from './util.js';
+
+const listeners = new Map();
+
+export function on(event, handler) {
+  if (!listeners.has(event)) listeners.set(event, new Set());
+  listeners.get(event).add(handler);
+  return () => listeners.get(event)?.delete(handler);
+}
+
+export function emit(event, detail) {
+  for (const handler of listeners.get(event) || []) {
+    try {
+      handler(detail);
+    } catch (error) {
+      console.error(`[event:${event}]`, error);
+    }
+  }
+}
+
+export const state = {
+  library: {
+    liked: [],
+    playlists: [],
+    savedAlbums: [],
+    savedArtists: [],
+    history: [],
+    downloads: [],
+    stats: { plays: 0, seconds: 0 },
+  },
+  settings: {
+    accent: 'dynamic',
+    customAccent: '#f2c46d',
+    quality: 'high',
+    downloadDir: '',
+    volume: 0.8,
+    muted: false,
+    normalize: false,
+    playbackRate: 1,
+    eq: { enabled: false, preset: 'Flat', preamp: 0, gains: Array(10).fill(0) },
+    animations: true,
+    lyricsPanel: true,
+    imageCacheLimit: 200,
+    songCacheLimit: 1024,
+    useLoginForBrowse: true,
+    songsOnly: false,
+    allowAgeRestricted: true,
+    discordRpcEnabled: false,
+    discordShowPaused: true,
+    discordActivityType: 2,
+    discordPresenceStatus: 'online',
+    discordDetailsSource: 'song',
+    discordStateSource: 'artist',
+    discordLargeTextSource: 'album',
+    discordLargeImage: 'album',
+    discordSmallImage: 'playpause',
+  },
+  account: {
+    signedIn: false,
+    name: '',
+    email: '',
+    channelHandle: '',
+    savedAt: 0,
+    useLoginForBrowse: true,
+    encryption: { available: true, reason: '' },
+    busy: false,
+  },
+  accountPlaylists: [],
+  accountPlaylistsState: 'idle',
+  accountPlaylistsError: '',
+  accountHistory: [],
+  accountHistoryState: 'idle',
+  accountHistoryError: '',
+  accountLiked: [],
+  accountLikedState: 'idle',
+  accountLikedError: '',
+  accountLibrary: { playlists: [], songs: [], albums: [], artists: [] },
+  accountLibraryState: { playlists: 'idle', songs: 'idle', albums: 'idle', artists: 'idle' },
+  accountLibraryError: { playlists: '', songs: '', albums: '', artists: '' },
+  discord: {
+    loggedIn: false,
+    profile: null,
+    enabled: false,
+    encryption: { available: true, reason: '' },
+    gateway: {
+      supported: false,
+      ready: false,
+      status: 'online',
+      error: '',
+      statusError: '',
+      statusUnsupported: false,
+      needsReconnect: false,
+    },
+    busy: false,
+  },
+  librarySource: 'local',
+  accountLibraryTab: 'liked',
+  likedIds: new Set(),
+  savedAlbumIds: new Set(),
+  savedArtistIds: new Set(),
+  downloads: [],
+  cache: { image: null, audio: null, covers: null },
+  route: { name: 'home', params: {} },
+  navStack: [{ name: 'home', params: {} }],
+  navIndex: 0,
+  home: null,
+  homeLoading: false,
+  homeError: '',
+  explore: {
+    charts: null,
+    chartsLoading: true,
+    chartsError: '',
+    country: '',
+    moods: null,
+    moodsLoading: true,
+    moodsError: '',
+    mood: null,
+    moodLoading: false,
+    moodError: '',
+    moodParams: '',
+    moodTitle: '',
+  },
+  search: {
+    query: '',
+    results: null,
+    loading: false,
+    error: '',
+    filter: 'all',
+    history: JSON.parse(localStorage.getItem('jb.searchHistory') || '[]'),
+  },
+  libraryTab: 'playlists',
+  playlistSync: {},
+  playlistDragging: false,
+  playlistDragId: '',
+  reorderUnlockedId: '',
+  page: null,
+  pageLoading: false,
+  pageError: '',
+  player: {
+    queue: [],
+    index: -1,
+    current: null,
+    detachedCurrent: false,
+    playing: false,
+    loading: false,
+    time: 0,
+    duration: 0,
+    volume: 0.8,
+    muted: false,
+    shuffle: false,
+    repeat: 'off',
+    lyrics: null,
+    lyricsFor: '',
+    lyricsLoading: false,
+    related: [],
+    panelOpen: true,
+    panelTab: 'lyrics',
+    fullOpen: false,
+    context: null,
+  },
+  stats: { plays: 0, seconds: 0 },
+  version: '1.0.0',
+  ready: false,
+};
+
+// Bumped whenever loadLibrary() replaces the whole library from the server. An
+// in-flight optimistic write captures this value and skips its rollback if a
+// reload (sign-out, account switch, expiry) already replaced the data. Without
+// this guard a late failure could splice old account-era entries back into the
+// fresh library.
+let libraryRevision = 0;
+
+export async function loadLibrary() {
+  const data = await api.get('/api/library');
+  state.library = {
+    liked: (data.liked || []).filter((track) => isTrackId(track?.id)),
+    playlists: (data.playlists || []).map((playlist) => ({
+      ...playlist,
+      tracks: (playlist.tracks || []).filter((track) => isTrackId(track?.id)),
+    })),
+    savedAlbums: data.savedAlbums || [],
+    savedArtists: data.savedArtists || [],
+    history: (data.history || []).filter((track) => isTrackId(track?.id)),
+    downloads: data.downloads || [],
+    stats: data.stats || { plays: 0, seconds: 0 },
+  };
+  libraryRevision += 1;
+  state.settings = { ...state.settings, ...(data.settings || {}) };
+  state.settings.eq = { ...state.settings.eq, ...(data.settings?.eq || {}) };
+  state.likedIds = new Set(state.library.liked.map((track) => track.id));
+  state.savedAlbumIds = new Set(state.library.savedAlbums.map((album) => album.id));
+  state.savedArtistIds = new Set(state.library.savedArtists.map((artist) => artist.id));
+  state.downloads = state.library.downloads || [];
+  state.stats = state.library.stats || { plays: 0, seconds: 0 };
+  state.player.volume = Number(state.settings.volume ?? 0.8);
+  state.player.muted = Boolean(state.settings.muted);
+  applyTheme();
+  emit('library:changed');
+  return data;
+}
+
+export function applyAccountStatus(info) {
+  if (!info) return false;
+  const previous = state.account;
+  const emailChanged = Boolean(info.signedIn) && info.email !== previous.email;
+  const changed = previous.signedIn !== Boolean(info.signedIn) || emailChanged;
+  const reset = !info.signedIn || emailChanged;
+  state.account = {
+    ...previous,
+    signedIn: Boolean(info.signedIn),
+    name: info.name || '',
+    email: info.email || '',
+    channelHandle: info.channelHandle || '',
+    savedAt: Number(info.savedAt) || 0,
+    useLoginForBrowse: info.useLoginForBrowse !== false,
+    encryption: info.encryption || previous.encryption,
+  };
+  state.settings.useLoginForBrowse = state.account.useLoginForBrowse;
+  if (reset) {
+    state.playlistSync = {};
+    state.accountPlaylists = [];
+    state.accountPlaylistsState = 'idle';
+    state.accountPlaylistsError = '';
+    accountPlaylistsRequest = null;
+    accountPlaylistsGeneration += 1;
+    state.accountHistory = [];
+    state.accountHistoryState = 'idle';
+    state.accountHistoryError = '';
+    state.accountLiked = [];
+    state.accountLikedState = 'idle';
+    state.accountLikedError = '';
+    state.accountLibrary = { playlists: [], songs: [], albums: [], artists: [] };
+    state.accountLibraryState = { playlists: 'idle', songs: 'idle', albums: 'idle', artists: 'idle' };
+    state.accountLibraryError = { playlists: '', songs: '', albums: '', artists: '' };
+    state.accountLibraryTab = 'liked';
+    if (!state.account.signedIn) {
+      state.librarySource = 'local';
+      if (state.libraryTab === 'remote-history') {
+        state.libraryTab = 'history';
+      }
+    }
+  }
+  return changed;
+}
+
+export async function loadAccount() {
+  const data = await api.get('/api/account');
+  applyAccountStatus(data);
+  return state.account;
+}
+
+export function applyDiscordStatus(info) {
+  if (!info) return state.discord;
+  state.discord = {
+    ...state.discord,
+    loggedIn: info.loggedIn === true,
+    profile: info.profile || null,
+    enabled: info.enabled === true,
+    encryption: info.encryption || state.discord.encryption,
+    gateway: info.gateway || state.discord.gateway,
+  };
+  emit('discord:changed', state.discord);
+  return state.discord;
+}
+
+export async function loadDiscord() {
+  if (!window.desktop?.discordStatus) {
+    state.discord.encryption = {
+      available: false,
+      reason: 'Discord Rich Presence is only available in the desktop app.',
+    };
+    return state.discord;
+  }
+  const data = await window.desktop.discordStatus();
+  return applyDiscordStatus(data);
+}
+
+export async function signInDiscord() {
+  if (!window.desktop?.discordLogin) {
+    throw new Error('Discord sign-in is only available in the desktop app');
+  }
+  state.discord.busy = true;
+  emit('discord:busy', true);
+  try {
+    const result = await window.desktop.discordLogin();
+    if (!result?.ok) {
+      if (result?.cancelled) return { ok: false, cancelled: true };
+      throw new Error(result?.error || 'Discord sign-in failed');
+    }
+    if (result.status) applyDiscordStatus(result.status);
+    return result;
+  } finally {
+    state.discord.busy = false;
+    emit('discord:busy', false);
+  }
+}
+
+export async function signOutDiscord() {
+  if (!window.desktop?.discordLogout) {
+    throw new Error('Discord sign-out is only available in the desktop app');
+  }
+  state.discord.busy = true;
+  emit('discord:busy', true);
+  try {
+    const result = await window.desktop.discordLogout();
+    if (result?.status) applyDiscordStatus(result.status);
+    return result;
+  } finally {
+    state.discord.busy = false;
+    emit('discord:busy', false);
+  }
+}
+
+// Artist artwork is resolved lazily through the normal artist page, then
+// cached by channel id. The small Discord image is optional, so a failure only
+// falls back to the play/pause asset.
+const artistThumbCache = new Map();
+const artistThumbInflight = new Map();
+
+function discordArtistId(track) {
+  const artist = Array.isArray(track?.artists)
+    ? track.artists.find((entry) => entry && String(entry.id || '').trim())
+    : null;
+  return artist ? String(artist.id).trim() : '';
+}
+
+export function discordArtistThumb(track) {
+  const id = discordArtistId(track);
+  return id ? artistThumbCache.get(id) || '' : '';
+}
+
+export function ensureDiscordArtistThumb(track) {
+  const id = discordArtistId(track);
+  if (!id) return Promise.resolve('');
+  if (artistThumbCache.has(id)) return Promise.resolve(artistThumbCache.get(id));
+  if (artistThumbInflight.has(id)) return artistThumbInflight.get(id);
+  const request = api
+    .get(`/api/artist/${encodeURIComponent(id)}`)
+    .then((data) => {
+      const thumb = String(data?.thumb || '').trim();
+      artistThumbCache.set(id, thumb);
+      return thumb;
+    })
+    .catch(() => {
+      // Cache the miss so a broken artist page cannot be retried on every
+      // five-second presence tick.
+      artistThumbCache.set(id, '');
+      return '';
+    })
+    .finally(() => {
+      artistThumbInflight.delete(id);
+    });
+  artistThumbInflight.set(id, request);
+  return request;
+}
+
+// The main process owns the Discord tokens and decides whether presence is on.
+// The renderer only describes the current player state; it never sees a token.
+export function syncDiscordPresence({ force = false } = {}) {
+  const bridge = window.desktop;
+  if (!bridge?.discordUpdatePresence || !state.discord.loggedIn) return Promise.resolve(null);
+  const player = state.player;
+  const track = player.current;
+  const artistList = Array.isArray(track?.artists)
+    ? track.artists
+        .map((entry) => String(entry?.name || '').trim())
+        .filter(Boolean)
+        .join(', ')
+    : '';
+  const album = track?.album && typeof track.album === 'object' ? track.album.name : track?.album;
+  const artistThumb = discordArtistThumb(track);
+  const wantsArtistArtwork = state.settings.discordSmallImage === 'artist';
+
+  if (wantsArtistArtwork && track && !artistThumb) {
+    ensureDiscordArtistThumb(track)
+      .then((thumb) => {
+        if (!thumb || state.player.current?.id !== track.id) return;
+        emit('discord:preview');
+        syncDiscordPresence({ force: true });
+      })
+      .catch(() => {});
+  }
+
+  return bridge
+    .discordUpdatePresence({
+      force: Boolean(force),
+      playing: Boolean(player.playing),
+      position: Number(player.time) || 0,
+      track: track
+        ? {
+            id: String(track.id || ''),
+            title: String(track.title || ''),
+            artist: String(track.artist || artistList || ''),
+            album: String(album || ''),
+            thumb: String(track.thumb || ''),
+            artistThumb: String(artistThumb || ''),
+            duration: Number(track.duration) || Number(player.duration) || 0,
+          }
+        : null,
+    })
+    .catch((error) => {
+      console.warn('[discord] Could not send presence:', error.message);
+      return null;
+    });
+}
+
+let accountPlaylistsRequest = null;
+let accountPlaylistsGeneration = 0;
+
+function accountPlaylistsStale(email) {
+  return !state.account.signedIn || state.account.email !== email;
+}
+
+export async function loadAccountPlaylistsFromCache() {
+  if (!state.account.signedIn) return false;
+  const email = state.account.email;
+  try {
+    const data = await api.get('/api/account/playlists?cached=true');
+    if (accountPlaylistsStale(email)) return false;
+    const playlists = Array.isArray(data?.playlists) ? data.playlists : [];
+    if (!playlists.length) return false;
+    state.accountPlaylists = playlists;
+    state.accountPlaylistsState = 'ready';
+    state.accountPlaylistsError = '';
+    emit('account:playlists', state.accountPlaylistsState);
+    return true;
+  } catch {
+    // The cache is an optimisation; the live fetch below is the source of truth.
+    return false;
+  }
+}
+
+export async function loadAccountPlaylists({ force = false, supersede = false } = {}) {
+  if (!state.account.signedIn) {
+    state.accountPlaylists = [];
+    state.accountPlaylistsState = 'signedout';
+    return false;
+  }
+  if (!force && ['ready', 'empty', 'signedout'].includes(state.accountPlaylistsState)) return false;
+  if (!force && state.accountPlaylistsState === 'loading') return false;
+  // Home and the boot refresh can ask at the same time; share one request per
+  // account so two library reads cannot race or double the network cost. A
+  // post-delete refresh passes supersede:true so it cannot join a request that
+  // was already in flight before the delete and resurrect the ghost row.
+  if (!supersede && accountPlaylistsRequest && accountPlaylistsRequest.email === state.account.email) {
+    return accountPlaylistsRequest.promise;
+  }
+  const generation = ++accountPlaylistsGeneration;
+  state.accountPlaylistsState = 'loading';
+  state.accountPlaylistsError = '';
+  emit('account:playlists', state.accountPlaylistsState);
+  const email = state.account.email;
+  const request = { email, promise: null };
+  request.promise = (async () => {
+    try {
+      const data = await api.get(`/api/account/playlists${force ? '?force=true' : ''}`);
+      if (accountPlaylistsStale(email) || generation !== accountPlaylistsGeneration) return false;
+      state.accountPlaylists = Array.isArray(data?.playlists) ? data.playlists : [];
+      state.accountPlaylistsState = state.accountPlaylists.length ? 'ready' : 'empty';
+      return true;
+    } catch (error) {
+      if (accountPlaylistsStale(email) || generation !== accountPlaylistsGeneration) return false;
+      if (error.status === 401) {
+        state.accountPlaylists = [];
+        state.accountPlaylistsState = 'signedout';
+        loadAccount().catch(() => {});
+      } else if (state.accountPlaylists.length) {
+        // Stale-while-revalidate: a failed background refresh keeps the cached
+        // rows instead of blanking the sidebar.
+        state.accountPlaylistsState = 'ready';
+        state.accountPlaylistsError = '';
+      } else {
+        state.accountPlaylistsState = 'error';
+        state.accountPlaylistsError = error.message || 'Could not load account playlists';
+      }
+      return true;
+    } finally {
+      if (accountPlaylistsRequest === request) accountPlaylistsRequest = null;
+      if (generation === accountPlaylistsGeneration) {
+        emit('account:playlists', state.accountPlaylistsState);
+      }
+    }
+  })();
+  accountPlaylistsRequest = request;
+  return request.promise;
+}
+
+export async function loadAccountHistory({ force = false } = {}) {
+  if (!state.account.signedIn) {
+    state.accountHistory = [];
+    state.accountHistoryState = 'signedout';
+    return false;
+  }
+  if (!force && ['available', 'empty', 'unsupported', 'signedout'].includes(state.accountHistoryState)) {
+    return false;
+  }
+  if (!force && state.accountHistoryState === 'loading') return false;
+  state.accountHistoryState = 'loading';
+  state.accountHistoryError = '';
+  emit('account:history', state.accountHistoryState);
+  try {
+    const data = await api.get('/api/account/history');
+    if (data?.available === false) {
+      state.accountHistory = [];
+      state.accountHistoryState = 'unsupported';
+    } else {
+      state.accountHistory = Array.isArray(data?.tracks) ? data.tracks : [];
+      state.accountHistoryState = state.accountHistory.length ? 'available' : 'empty';
+    }
+    return true;
+  } catch (error) {
+    if (error.status === 401) {
+      state.accountHistory = [];
+      state.accountHistoryState = 'signedout';
+      loadAccount().catch(() => {});
+    } else {
+      state.accountHistory = [];
+      state.accountHistoryState = 'error';
+      state.accountHistoryError = error.message || 'Could not load YouTube Music history';
+    }
+    return true;
+  } finally {
+    emit('account:history', state.accountHistoryState);
+  }
+}
+
+export const ACCOUNT_LIBRARY_TYPES = ['playlists', 'songs', 'albums', 'artists'];
+
+export async function loadAccountLiked({ force = false } = {}) {
+  if (!state.account.signedIn) {
+    state.accountLiked = [];
+    state.accountLikedState = 'signedout';
+    return false;
+  }
+  if (!force && ['ready', 'empty', 'signedout'].includes(state.accountLikedState)) return false;
+  if (!force && state.accountLikedState === 'loading') return false;
+  state.accountLikedState = 'loading';
+  state.accountLikedError = '';
+  emit('account:liked', state.accountLikedState);
+  try {
+    const data = await api.get('/api/account/liked');
+    state.accountLiked = Array.isArray(data?.tracks) ? data.tracks : [];
+    state.accountLikedState = state.accountLiked.length ? 'ready' : 'empty';
+    return true;
+  } catch (error) {
+    if (error.status === 401) {
+      state.accountLiked = [];
+      state.accountLikedState = 'signedout';
+      loadAccount().catch(() => {});
+    } else {
+      state.accountLiked = [];
+      state.accountLikedState = 'error';
+      state.accountLikedError = error.message || 'Could not load liked songs';
+    }
+    return true;
+  } finally {
+    emit('account:liked', state.accountLikedState);
+  }
+}
+
+export async function loadAccountLibrary(type, { force = false } = {}) {
+  const value = String(type || '');
+  if (!ACCOUNT_LIBRARY_TYPES.includes(value)) return false;
+  if (!state.account.signedIn) {
+    state.accountLibrary[value] = [];
+    state.accountLibraryState[value] = 'signedout';
+    return false;
+  }
+  const status = state.accountLibraryState[value];
+  if (!force && ['ready', 'empty', 'signedout'].includes(status)) return false;
+  if (!force && status === 'loading') return false;
+  state.accountLibraryState[value] = 'loading';
+  state.accountLibraryError[value] = '';
+  emit('account:library', { type: value, state: 'loading' });
+  try {
+    const data = await api.get(
+      `/api/account/library?type=${encodeURIComponent(value)}${force ? '&force=true' : ''}`
+    );
+    state.accountLibrary[value] = Array.isArray(data?.items) ? data.items : [];
+    state.accountLibraryState[value] = state.accountLibrary[value].length ? 'ready' : 'empty';
+    return true;
+  } catch (error) {
+    if (error.status === 401) {
+      state.accountLibrary[value] = [];
+      state.accountLibraryState[value] = 'signedout';
+      loadAccount().catch(() => {});
+    } else {
+      state.accountLibrary[value] = [];
+      state.accountLibraryState[value] = 'error';
+      state.accountLibraryError[value] = error.message || 'Could not load your YouTube Music library';
+    }
+    return true;
+  } finally {
+    emit('account:library', { type: value, state: state.accountLibraryState[value] });
+  }
+}
+
+function requireDesktopAccount() {
+  if (!window.desktop?.accountLogin) {
+    throw new Error('Signing in is only available in the desktop app');
+  }
+  return window.desktop;
+}
+
+export async function signInAccount() {
+  const desktop = requireDesktopAccount();
+  state.account.busy = true;
+  emit('account:busy', true);
+  try {
+    const result = await desktop.accountLogin();
+    if (!result?.ok) {
+      if (result?.cancelled) return { ok: false, cancelled: true };
+      throw new Error(result?.error || 'YouTube sign-in failed');
+    }
+    await loadAccount();
+    emit('account:changed', state.account);
+    return result;
+  } finally {
+    state.account.busy = false;
+    emit('account:busy', false);
+  }
+}
+
+export async function signOutAccount() {
+  const desktop = requireDesktopAccount();
+  state.account.busy = true;
+  emit('account:busy', true);
+  try {
+    const result = await desktop.accountLogout();
+    applyAccountStatus(result?.account);
+    emit('account:changed', state.account);
+    return result;
+  } finally {
+    state.account.busy = false;
+    emit('account:busy', false);
+  }
+}
+
+export async function switchAccount() {
+  const desktop = requireDesktopAccount();
+  state.account.busy = true;
+  emit('account:busy', true);
+  try {
+    const result = await desktop.accountSwitch();
+    await loadAccount().catch(() => {});
+    emit('account:changed', state.account);
+    return result;
+  } finally {
+    state.account.busy = false;
+    emit('account:busy', false);
+  }
+}
+
+export function applyTheme() {
+  if (state.settings.accent === 'custom') {
+    applyAccent(state.settings.customAccent || '#f2c46d', hexToRgb(state.settings.customAccent));
+  } else {
+    applyAccent('#f2c46d', '242, 196, 109');
+  }
+  document.body.classList.toggle('no-animations', !state.settings.animations);
+}
+
+export function isLiked(id) {
+  return state.likedIds.has(id);
+}
+
+function makeLocalPlaylistId() {
+  return `local_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+const REMOTE_SYSTEM_PLAYLISTS = new Set(['LM', 'SE', 'WL']);
+
+function normalizeRemotePlaylistId(value) {
+  const id = String(value || '').trim();
+  return id.startsWith('VL') ? id.slice(2) : id;
+}
+
+// A download from an account-only page has no local playlist to attach progress
+// to. Add the mirror optimistically so the sidebar swaps cloud -> cloudDownload
+// before the batch request returns; the server creates the same entry when it
+// is missing (for example after a reload).
+function addDownloadMirror(page) {
+  const remotePlaylistId = normalizeRemotePlaylistId(page?.remotePlaylistId);
+  if (!remotePlaylistId || REMOTE_SYSTEM_PLAYLISTS.has(remotePlaylistId)) return null;
+  const existing = state.library.playlists.find(
+    (entry) => normalizeRemotePlaylistId(entry.remotePlaylistId) === remotePlaylistId
+  );
+  if (existing) return existing;
+  const now = Date.now();
+  const tracks = Array.isArray(page.tracks) ? page.tracks.slice() : [];
+  const mirror = {
+    id: makeLocalPlaylistId(),
+    name: page.title || page.name || 'Playlist',
+    description: page.description || '',
+    thumb: page.thumb || '',
+    tracks,
+    syncMode: 'remote',
+    origin: 'youtube',
+    remoteAccountId: state.account.email || '',
+    remotePlaylistId,
+    remoteOwned: isOwnedPlaylistPage(page),
+    remoteSaved: true,
+    syncedTrackIds: tracks.filter((track) => isTrackId(track?.id)).map((track) => track.id),
+    lastSyncedAt: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+  state.library.playlists.unshift(mirror);
+  return mirror;
+}
+
+// Pull sync must not replace the tracks while a local add/remove/rename,
+// reorder request, or pointer drag is in flight. The counters are per playlist;
+// waiters resolve only when every one of those has settled.
+const playlistWriteCounts = new Map();
+const playlistReorderCounts = new Map();
+const playlistIdleWaiters = new Map();
+const playlistOrderRevisions = new Map();
+const reorderQueue = [];
+let reorderActive = false;
+
+function beginPlaylistWrite(id) {
+  playlistWriteCounts.set(id, (playlistWriteCounts.get(id) || 0) + 1);
+}
+
+function resolvePlaylistIdle(id) {
+  if (isPlaylistEditing(id)) return;
+  const waiters = playlistIdleWaiters.get(id);
+  if (!waiters) return;
+  playlistIdleWaiters.delete(id);
+  for (const resolve of waiters) resolve();
+}
+
+function endPlaylistWrite(id) {
+  const next = (playlistWriteCounts.get(id) || 1) - 1;
+  if (next > 0) {
+    playlistWriteCounts.set(id, next);
+    return;
+  }
+  playlistWriteCounts.delete(id);
+  resolvePlaylistIdle(id);
+}
+
+export function setPlaylistDragging(active, id = '') {
+  const wasActive = state.playlistDragging;
+  const previousId = state.playlistDragId;
+  state.playlistDragging = Boolean(active);
+  state.playlistDragId = active ? String(id || '') : '';
+  if (wasActive && !state.playlistDragging && previousId) resolvePlaylistIdle(previousId);
+}
+
+function beginPlaylistReorder(id) {
+  playlistReorderCounts.set(id, (playlistReorderCounts.get(id) || 0) + 1);
+}
+
+function endPlaylistReorder(id) {
+  const next = (playlistReorderCounts.get(id) || 1) - 1;
+  if (next > 0) {
+    playlistReorderCounts.set(id, next);
+    return;
+  }
+  playlistReorderCounts.delete(id);
+  resolvePlaylistIdle(id);
+}
+
+export function isPlaylistEditing(id) {
+  return (
+    (playlistWriteCounts.get(id) || 0) > 0 ||
+    (playlistReorderCounts.get(id) || 0) > 0 ||
+    (state.playlistDragging && state.playlistDragId === id)
+  );
+}
+
+export function whenPlaylistIdle(id) {
+  if (!isPlaylistEditing(id)) return Promise.resolve();
+  return new Promise((resolve) => {
+    if (!playlistIdleWaiters.has(id)) playlistIdleWaiters.set(id, new Set());
+    playlistIdleWaiters.get(id).add(resolve);
+  });
+}
+
+function playlistOrderKey(playlist) {
+  return (playlist?.tracks || [])
+    .map((track) => `${track.id}:${track.setVideoId || ''}`)
+    .join('|');
+}
+
+// A playlist can be reordered when it is local or owned and every repeated
+// video id has its own setVideoId. `unlocked` controls whether the drag handles
+// are active; a read-only playlist keeps a disabled header lock so the tooltip
+// explains why. A live owned page uses the same checks; it has no syncMode,
+// which is intentional.
+export function playlistReorderState(playlist, pageMode = false) {
+  const key = playlistReorderKey(playlist, pageMode);
+  if (!playlist) {
+    return { enabled: false, unlocked: false, key, reason: 'Playlist not found.' };
+  }
+  if (playlistAccountMismatch(playlist)) {
+    return {
+      enabled: false,
+      unlocked: false,
+      key,
+      reason: playlistAccountLockReason(playlist),
+    };
+  }
+  if (playlist.syncMode === 'remote' && !playlist.remoteOwned) {
+    return {
+      enabled: false,
+      unlocked: false,
+      key,
+      reason: 'This playlist is read-only in your library.',
+    };
+  }
+  const tracks = Array.isArray(playlist.tracks) ? playlist.tracks : [];
+  if (tracks.length < 2) {
+    return { enabled: false, unlocked: false, key, reason: 'Add at least two songs to reorder.' };
+  }
+  const seen = new Map();
+  for (const track of tracks) {
+    if (!isTrackId(track?.id)) continue;
+    const info = seen.get(track.id) || { count: 0, setVideoIds: new Set() };
+    info.count += 1;
+    info.setVideoIds.add(String(track.setVideoId || ''));
+    seen.set(track.id, info);
+    if (info.count > 1 && (info.setVideoIds.has('') || info.setVideoIds.size < info.count)) {
+      return {
+        enabled: false,
+        unlocked: false,
+        key,
+        reason: 'This playlist has duplicate songs that cannot be told apart.',
+      };
+    }
+  }
+  return {
+    enabled: true,
+    unlocked: isPlaylistReorderUnlocked(playlist, pageMode),
+    key,
+    reason: 'Drag to reorder',
+  };
+}
+
+// Reordering is unlocked per playlist from the header lock, not per row. The
+// key keeps a local playlist and a live YouTube page separate even when they
+// mirror the same remote id; a route change clears it.
+export function playlistReorderKey(playlist, pageMode = false) {
+  if (!playlist) return '';
+  if (pageMode) {
+    const id = String(playlist.remotePlaylistId || playlist.id || '').replace(/^VL/, '');
+    return id ? `page:${id}` : '';
+  }
+  return playlist.id ? `local:${playlist.id}` : '';
+}
+
+export function isPlaylistReorderUnlocked(playlist, pageMode = false) {
+  const key = playlistReorderKey(playlist, pageMode);
+  return Boolean(key) && state.reorderUnlockedId === key;
+}
+
+export function setPlaylistReorderUnlocked(playlist, unlocked, pageMode = false) {
+  const key = playlistReorderKey(playlist, pageMode);
+  state.reorderUnlockedId = unlocked && key ? key : '';
+}
+
+export function clearPlaylistReorderUnlocked() {
+  state.reorderUnlockedId = '';
+}
+
+// Patch the playlist order before the request. The caller moves the matching
+// DOM row immediately; the returned snapshot lets a failure restore only this
+// move when no later reorder has landed. Live owned pages use the same path
+// with their own revision key, because they have no local playlist yet.
+function moveTracksLocally(
+  target,
+  key,
+  { trackId, predecessorId = null, trackSetVideoId = '', predecessorSetVideoId = '' } = {}
+) {
+  if (!target || !Array.isArray(target.tracks) || !isTrackId(trackId)) return null;
+  const before = target.tracks.slice();
+  const findIndex = (videoId, setVideoId) => {
+    const exact = setVideoId
+      ? target.tracks.findIndex(
+          (entry) => entry.id === videoId && entry.setVideoId === setVideoId
+        )
+      : -1;
+    return exact >= 0 ? exact : target.tracks.findIndex((entry) => entry.id === videoId);
+  };
+  const from = findIndex(trackId, String(trackSetVideoId || ''));
+  if (from < 0) return null;
+  const [moved] = target.tracks.splice(from, 1);
+  let insertAt = 0;
+  if (predecessorId) {
+    const at = findIndex(predecessorId, String(predecessorSetVideoId || ''));
+    if (at < 0) {
+      target.tracks.splice(from, 0, moved);
+      return null;
+    }
+    insertAt = at + 1;
+  }
+  if (insertAt === from) {
+    target.tracks.splice(from, 0, moved);
+    return null;
+  }
+  target.tracks.splice(insertAt, 0, moved);
+  target.updatedAt = Date.now();
+  const revision = (playlistOrderRevisions.get(key) || 0) + 1;
+  playlistOrderRevisions.set(key, revision);
+  return {
+    target,
+    key,
+    before,
+    revision,
+    libraryRevision,
+    afterKey: playlistOrderKey(target),
+  };
+}
+
+export function movePlaylistTrackLocally(playlistId, body) {
+  const playlist = state.library.playlists.find((entry) => entry.id === playlistId);
+  const result = moveTracksLocally(playlist, playlistId, body || {});
+  return result ? { ...result, playlist } : null;
+}
+
+export function movePageTrackLocally(page, body) {
+  const remoteId = normalizeRemotePlaylistId(page?.remotePlaylistId);
+  if (!remoteId) return null;
+  const result = moveTracksLocally(page, `remote:${remoteId}`, body || {});
+  return result ? { ...result, page } : null;
+}
+
+export function restorePlaylistOrder(playlistId, optimistic) {
+  if (!optimistic) return false;
+  if (optimistic.libraryRevision !== libraryRevision) return false;
+  const target =
+    optimistic.target ||
+    state.library.playlists.find((entry) => entry.id === playlistId);
+  if (!target) return false;
+  if ((playlistOrderRevisions.get(optimistic.key || playlistId) || 0) !== optimistic.revision) {
+    return false;
+  }
+  target.tracks = optimistic.before.slice();
+  target.updatedAt = Date.now();
+  playlistOrderRevisions.set(optimistic.key || playlistId, optimistic.revision + 1);
+  return true;
+}
+
+// A live page may already have a mirror from an older build that is still
+// marked read-only. The server rejects reorders for that mirror, so the handle
+// and the track menu must agree with it instead of trusting the page alone.
+export function livePageReorderState(page) {
+  const remoteId = normalizeRemotePlaylistId(page?.remotePlaylistId);
+  const mirror = state.library.playlists.find(
+    (entry) => normalizeRemotePlaylistId(entry.remotePlaylistId) === remoteId
+  );
+  if (mirror && playlistAccountMismatch(mirror)) {
+    return {
+      enabled: false,
+      unlocked: false,
+      key: playlistReorderKey(page, true),
+      reason: playlistAccountLockReason(mirror),
+    };
+  }
+  if (mirror && mirror.syncMode === 'remote' && !mirror.remoteOwned) {
+    return {
+      enabled: false,
+      unlocked: false,
+      key: playlistReorderKey(page, true),
+      reason: 'This playlist is read-only in your library.',
+    };
+  }
+  return playlistReorderState(page, true);
+}
+
+// One reorder request is in flight at a time. A rapid second drop waits, and
+// pull sync waits for the whole queue through whenPlaylistIdle().
+export function enqueuePlaylistReorder(playlistId, body) {
+  beginPlaylistReorder(playlistId);
+  return new Promise((resolve, reject) => {
+    reorderQueue.push({ playlistId, body, resolve, reject });
+    pumpPlaylistReorderQueue();
+  });
+}
+
+async function pumpPlaylistReorderQueue() {
+  if (reorderActive) return;
+  const job = reorderQueue.shift();
+  if (!job) return;
+  reorderActive = true;
+  try {
+    const result = await api.patch(
+      `/api/playlists/${encodeURIComponent(job.playlistId)}/reorder`,
+      job.body
+    );
+    job.resolve(result);
+  } catch (error) {
+    job.reject(error);
+  } finally {
+    reorderActive = false;
+    endPlaylistReorder(job.playlistId);
+    pumpPlaylistReorderQueue();
+  }
+}
+
+export function canSyncPlaylists() {
+  return Boolean(state.account.signedIn && state.settings.useLoginForBrowse !== false);
+}
+
+// A remote playlist page can be edited before it has a local mirror. The
+// backend returns `remoteOwned`; keep accepting the older `owned` field while
+// cached pages from an older server are still in memory.
+export function isOwnedPlaylistPage(page) {
+  return Boolean(page?.remotePlaylistId && (page.remoteOwned === true || page.owned === true));
+}
+
+export function playlistAccountMismatch(playlist) {
+  // A local-only playlist has no account link, even if an old library kept a
+  // stale owner email. Only a playlist that is still linked to YouTube can be
+  // owned by the previous account.
+  if (!playlist || (!playlist.remotePlaylistId && (!playlist.syncMode || playlist.syncMode === 'off'))) {
+    return false;
+  }
+  const email = String(state.account.email || '').toLowerCase();
+  const owner = String(playlist?.remoteAccountId || '').toLowerCase();
+  return Boolean(owner && email && owner !== email);
+}
+
+// A playlist linked to another Google account is read-only until the user
+// signs back into that account. The local copy stays playable and can be
+// removed from this PC, but syncing, downloading and every edit are locked.
+const PLAYLIST_LOCK_REASON =
+  'This playlist is linked to another account. Sign in to that account to sync, download or edit it.';
+
+export function playlistAccountLockReason(playlist) {
+  const owner = maskEmail(playlist?.remoteAccountId);
+  return owner
+    ? `This playlist is locked to ${owner}. Sign in to that account to sync, download or edit it.`
+    : PLAYLIST_LOCK_REASON;
+}
+
+function lockedPlaylistError(playlist) {
+  const error = new Error(playlistAccountLockReason(playlist));
+  error.code = 'account-mismatch';
+  return error;
+}
+
+export function describeWriteError(error) {
+  if (error?.code === 'auth' || error?.status === 401) return 'Session expired. Please sign in again.';
+  if (error?.code === 'forbidden' || error?.status === 403) {
+    return 'YouTube rejected this action. You may need to sign in again or wait a moment.';
+  }
+  if (error?.code === 'network' || (!error?.status && !error?.code)) {
+    return 'Network error, please try again.';
+  }
+  return error?.message || 'Something went wrong.';
+}
+
+function rethrowWrite(error) {
+  const expired = error?.code === 'auth' || error?.status === 401;
+  const next = new Error(describeWriteError(error));
+  next.status = error?.status;
+  next.code = error?.code;
+  if (expired) {
+    loadAccount()
+      .then(() => emit('account:expired', state.account))
+      .catch(() => {});
+  }
+  throw next;
+}
+
+export async function toggleLike(track) {
+  if (!isTrackId(track?.id)) return false;
+  const beforeIndex = state.library.liked.findIndex((entry) => entry.id === track.id);
+  const beforeEntry = beforeIndex >= 0 ? state.library.liked[beforeIndex] : null;
+  const revision = libraryRevision;
+  const liked = !state.likedIds.has(track.id);
+  if (liked) {
+    state.likedIds.add(track.id);
+    state.library.liked.unshift({ ...track, likedAt: Date.now() });
+  } else {
+    state.likedIds.delete(track.id);
+    state.library.liked = state.library.liked.filter((entry) => entry.id !== track.id);
+  }
+  emit('like:changed', { id: track.id, liked });
+  try {
+    const result = await api.post('/api/like', { track, liked });
+    return result.liked;
+  } catch (error) {
+    if (revision === libraryRevision) {
+      if (liked) {
+        state.likedIds.delete(track.id);
+        state.library.liked = state.library.liked.filter((entry) => entry.id !== track.id);
+      } else if (!state.likedIds.has(track.id)) {
+        // Restore the entry itself so its original likedAt survives, and only
+        // if a concurrent unlike did not already put it back.
+        state.likedIds.add(track.id);
+        const restored = beforeEntry || { ...track, likedAt: Date.now() };
+        const at = Math.min(Math.max(0, beforeIndex), state.library.liked.length);
+        state.library.liked.splice(at, 0, restored);
+      }
+      emit('like:changed', { id: track.id, liked: !liked });
+    }
+    rethrowWrite(error);
+  }
+}
+
+export function recordHistory(track) {
+  if (!isTrackId(track?.id)) return;
+  const filtered = state.library.history.filter((entry) => entry.id !== track.id);
+  filtered.unshift({ ...track, playedAt: Date.now() });
+  state.library.history = filtered.slice(0, 250);
+  state.stats.plays = (state.stats.plays || 0) + 1;
+  api.post('/api/history', { track }).catch(() => {});
+}
+
+export async function clearHistory() {
+  await api.del('/api/history');
+  state.library.history = [];
+  emit('library:changed');
+}
+
+export function addListeningSeconds(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return;
+  state.stats.seconds = (state.stats.seconds || 0) + seconds;
+  api.post('/api/stats', { seconds }).catch(() => {});
+}
+
+export async function patchSettings(patch) {
+  state.settings = { ...state.settings, ...patch };
+  if (patch.eq) state.settings.eq = { ...state.settings.eq, ...patch.eq };
+  applyTheme();
+  emit('settings:changed', patch);
+  try {
+    const saved = await api.patch('/api/settings', patch);
+    state.settings = { ...state.settings, ...saved };
+    state.settings.eq = { ...state.settings.eq, ...(saved.eq || {}) };
+    return saved;
+  } catch (error) {
+    console.error('[settings]', error);
+    throw error;
+  }
+}
+
+function playlistWritePath(playlist, suffix = '') {
+  // Route by sync mode, not by the remote id. An ON playlist exists locally for
+  // a moment before its YouTube copy has an id; the remote routes wait for that
+  // create instead of treating the edit as local only.
+  const remote = playlist.syncMode !== 'off' || Boolean(playlist.remotePlaylistId);
+  const base = remote
+    ? `/api/playlists/remote/${encodeURIComponent(playlist.id)}`
+    : `/api/playlists/${encodeURIComponent(playlist.id)}`;
+  return base + suffix;
+}
+
+// The new local playlist exists in state before this function returns, so the
+// caller can navigate immediately. `done` settles after the remote push. An ON
+// playlist uses the remote route and is pushed once; an OFF playlist uses the
+// local route and never touches the network.
+export function createPlaylist(
+  name,
+  description = '',
+  { id = makeLocalPlaylistId(), track = null, syncMode = 'off' } = {}
+) {
+  const mode = syncMode === 'on' ? 'on' : 'off';
+  const now = Date.now();
+  const revision = libraryRevision;
+  const seed = isTrackId(track?.id) ? track : null;
+  const playlist = {
+    id,
+    name,
+    description,
+    thumb: seed?.thumb || '',
+    tracks: seed ? [seed] : [],
+    syncMode: mode,
+    origin: 'user',
+    remoteAccountId: mode === 'on' ? state.account.email || '' : '',
+    remotePlaylistId: '',
+    remoteOwned: false,
+    remoteSaved: false,
+    syncedTrackIds: mode === 'on' && seed ? [seed.id] : [],
+    lastSyncedAt: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+  state.library.playlists.unshift(playlist);
+  emit('library:changed');
+  beginPlaylistWrite(playlist.id);
+  const path = mode === 'on' ? '/api/playlists/remote' : '/api/playlists';
+  const done = api
+    .post(path, { id: playlist.id, name, description, track: seed || undefined, syncMode: mode })
+    .then((result) => {
+      const saved = result?.playlist || result;
+      if (!saved) return playlist;
+      if (saved.deleted) return saved;
+      // A different local id means the server rejected the optimistic id (a
+      // collision). Adopt its entry so later writes address the real one.
+      if (saved.id && saved.id !== playlist.id) {
+        const at = state.library.playlists.findIndex((entry) => entry.id === playlist.id);
+        if (at >= 0) state.library.playlists[at] = saved;
+        emit('library:changed');
+        return saved;
+      }
+      // Adopt only the remote link. The response can predate a rename or a
+      // track edit that waited for this create, so the fields the user changed
+      // stay as they are.
+      const previousMode = playlist.syncMode;
+      if (saved.remotePlaylistId) playlist.remotePlaylistId = saved.remotePlaylistId;
+      if (typeof saved.remoteOwned === 'boolean') playlist.remoteOwned = saved.remoteOwned;
+      if (typeof saved.remoteSaved === 'boolean') playlist.remoteSaved = saved.remoteSaved;
+      if (saved.remoteAccountId) playlist.remoteAccountId = saved.remoteAccountId;
+      if (saved.syncMode && saved.syncMode !== playlist.syncMode) playlist.syncMode = saved.syncMode;
+      if (playlist.syncMode === 'off') {
+        playlist.syncedTrackIds = [];
+      } else if (Array.isArray(saved.syncedTrackIds)) {
+        playlist.syncedTrackIds = Array.from(
+          new Set([...(playlist.syncedTrackIds || []), ...saved.syncedTrackIds])
+        );
+      }
+      if (saved.lastSyncedAt) {
+        playlist.lastSyncedAt = Math.max(playlist.lastSyncedAt || 0, saved.lastSyncedAt);
+      }
+      if (playlist.syncMode !== previousMode) emit('library:changed');
+      return playlist;
+    })
+    .catch((error) => {
+      if (revision === libraryRevision) {
+        state.library.playlists = state.library.playlists.filter((entry) => entry.id !== playlist.id);
+        emit('library:changed');
+      }
+      rethrowWrite(error);
+    })
+    .finally(() => endPlaylistWrite(playlist.id));
+  return { playlist, done };
+}
+
+export async function updatePlaylist(id, changes) {
+  const playlist = state.library.playlists.find((entry) => entry.id === id);
+  if (!playlist) {
+    const error = new Error('Playlist not found');
+    error.code = 'local';
+    throw error;
+  }
+  if (playlistAccountMismatch(playlist)) throw lockedPlaylistError(playlist);
+  const revision = libraryRevision;
+  const previous = { name: playlist.name, description: playlist.description };
+  const applied = {};
+  if (typeof changes.name === 'string') {
+    playlist.name = changes.name.trim() || playlist.name;
+    applied.name = playlist.name;
+  }
+  if (typeof changes.description === 'string') {
+    playlist.description = changes.description;
+    applied.description = playlist.description;
+  }
+  playlist.updatedAt = Date.now();
+  emit('library:changed');
+  beginPlaylistWrite(id);
+  try {
+    const result = await api.patch(playlistWritePath(playlist), changes);
+    const saved = result?.playlist || result;
+    if (saved) Object.assign(playlist, saved);
+    return playlist;
+  } catch (error) {
+    // Restore only the fields this request wrote, and only while they still
+    // hold that value. A concurrent edit to the other field stays.
+    if (revision === libraryRevision) {
+      if (applied.name !== undefined && playlist.name === applied.name) {
+        playlist.name = previous.name;
+      }
+      if (applied.description !== undefined && playlist.description === applied.description) {
+        playlist.description = previous.description;
+      }
+      playlist.updatedAt = Date.now();
+      emit('library:changed');
+    }
+    rethrowWrite(error);
+  } finally {
+    endPlaylistWrite(id);
+  }
+}
+
+export async function deletePlaylist(id, { remote = false } = {}) {
+  const index = state.library.playlists.findIndex((entry) => entry.id === id);
+  if (index < 0) return;
+  const revision = libraryRevision;
+  const playlist = state.library.playlists[index];
+  const path =
+    playlist.syncMode !== 'off' || playlist.remotePlaylistId
+      ? `/api/playlists/remote/${encodeURIComponent(id)}?remote=${remote ? '1' : '0'}`
+      : `/api/playlists/${encodeURIComponent(id)}`;
+  state.library.playlists.splice(index, 1);
+  emit('library:changed');
+  beginPlaylistWrite(id);
+  try {
+    return await api.del(path);
+  } catch (error) {
+    // Put back only this playlist, at its old position, if a reload or another
+    // action has not already restored it. A 404 means the server no longer has
+    // it (for example a failed synced create removed it), so do not resurrect.
+    if (
+      error.status !== 404 &&
+      revision === libraryRevision &&
+      !state.library.playlists.some((entry) => entry.id === playlist.id)
+    ) {
+      const at = Math.min(Math.max(0, index), state.library.playlists.length);
+      state.library.playlists.splice(at, 0, playlist);
+      emit('library:changed');
+    }
+    rethrowWrite(error);
+  } finally {
+    endPlaylistWrite(id);
+  }
+}
+
+export async function addToPlaylist(id, track) {
+  const playlist = state.library.playlists.find((entry) => entry.id === id);
+  if (!playlist) {
+    const error = new Error('Playlist not found');
+    error.code = 'local';
+    throw error;
+  }
+  if (playlistAccountMismatch(playlist)) throw lockedPlaylistError(playlist);
+  if (playlist.tracks.some((entry) => entry.id === track.id)) return playlist;
+  const revision = libraryRevision;
+  const previousThumb = playlist.thumb;
+  playlist.tracks.push(track);
+  if (!playlist.thumb) playlist.thumb = track.thumb || '';
+  playlist.updatedAt = Date.now();
+  emit('library:changed');
+  beginPlaylistWrite(id);
+  try {
+    const result = await api.post(playlistWritePath(playlist, '/tracks'), { track });
+    const saved = result?.playlist || result;
+    if (saved) Object.assign(playlist, saved);
+    return playlist;
+  } catch (error) {
+    // Remove only the track this request added. A different track added while
+    // YouTube was handling the push stays.
+    if (revision === libraryRevision) {
+      const at = playlist.tracks.findIndex((entry) => entry.id === track.id);
+      if (at >= 0) playlist.tracks.splice(at, 1);
+      if (!previousThumb && playlist.thumb === (track.thumb || '')) playlist.thumb = '';
+      playlist.updatedAt = Date.now();
+      emit('library:changed');
+    }
+    rethrowWrite(error);
+  } finally {
+    endPlaylistWrite(id);
+  }
+}
+
+export async function removeFromPlaylist(id, trackId, { fromPage = false } = {}) {
+  const playlist = state.library.playlists.find((entry) => entry.id === id);
+  if (!playlist) {
+    const error = new Error('Playlist not found');
+    error.code = 'local';
+    throw error;
+  }
+  if (playlistAccountMismatch(playlist)) throw lockedPlaylistError(playlist);
+  const revision = libraryRevision;
+  const removedIndex = playlist.tracks.findIndex((entry) => entry.id === trackId);
+  const removedTrack = removedIndex >= 0 ? playlist.tracks[removedIndex] : null;
+  playlist.tracks = playlist.tracks.filter((entry) => entry.id !== trackId);
+  playlist.updatedAt = Date.now();
+  emit('library:changed');
+  beginPlaylistWrite(id);
+  try {
+    const result = await api.del(
+      playlistWritePath(playlist, `/tracks/${encodeURIComponent(trackId)}`) +
+        (fromPage ? '?from=page' : '')
+    );
+    const saved = result?.playlist || result;
+    if (saved) Object.assign(playlist, saved);
+    return playlist;
+  } catch (error) {
+    // Put back only the track this request removed, at its old position. A
+    // different add or remove that landed meanwhile stays.
+    if (revision === libraryRevision) {
+      if (removedTrack && !playlist.tracks.some((entry) => entry.id === trackId)) {
+        const at = Math.min(Math.max(0, removedIndex), playlist.tracks.length);
+        playlist.tracks.splice(at, 0, removedTrack);
+      }
+      playlist.updatedAt = Date.now();
+      emit('library:changed');
+    }
+    rethrowWrite(error);
+  } finally {
+    endPlaylistWrite(id);
+  }
+}
+
+// A remote playlist page can add or remove a track before the playlist has a
+// local mirror. The server creates the mirror silently, then pushes the write;
+// this helper adopts the returned mirror so the sidebar and local page update
+// without a reload.
+export async function addToAccountPlaylist(remoteId, track, info = {}) {
+  const id = normalizeRemotePlaylistId(remoteId);
+  if (!id) throw new Error('Playlist not found');
+  const mirror = state.library.playlists.find(
+    (entry) => normalizeRemotePlaylistId(entry.remotePlaylistId) === id
+  );
+  if (mirror) return addToPlaylist(mirror.id, track);
+  const result = await api.post(`/api/playlists/remote/${encodeURIComponent(id)}/tracks`, {
+    track,
+    playlist: { name: info.name || '', thumb: info.thumb || '' },
+  });
+  const saved = result?.playlist;
+  if (saved && !state.library.playlists.some((entry) => entry.id === saved.id)) {
+    state.library.playlists.unshift(saved);
+    emit('library:changed');
+  }
+  return saved || null;
+}
+
+export async function removeFromAccountPlaylist(remoteId, trackId, { fromPage = false } = {}) {
+  const id = normalizeRemotePlaylistId(remoteId);
+  if (!id) throw new Error('Playlist not found');
+  const mirror = state.library.playlists.find(
+    (entry) => normalizeRemotePlaylistId(entry.remotePlaylistId) === id
+  );
+  if (mirror) return removeFromPlaylist(mirror.id, trackId, { fromPage });
+  const result = await api.del(
+    `/api/playlists/remote/${encodeURIComponent(id)}/tracks/${encodeURIComponent(trackId)}${
+      fromPage ? '?from=page' : ''
+    }`
+  );
+  const saved = result?.playlist;
+  if (saved && !state.library.playlists.some((entry) => entry.id === saved.id)) {
+    state.library.playlists.unshift(saved);
+    emit('library:changed');
+  }
+  return saved || null;
+}
+
+// A reorder started on a live YouTube page is resolved by the server into a
+// local mirror. Adopt the returned playlist so the sidebar swaps the account
+// row for the saved copy and the local page can take over immediately.
+export function adoptPlaylistMirror(playlist) {
+  if (!playlist?.id) return null;
+  const existing = state.library.playlists.find((entry) => entry.id === playlist.id);
+  if (existing) {
+    Object.assign(existing, playlist);
+    return existing;
+  }
+  state.library.playlists.unshift(playlist);
+  return playlist;
+}
+
+// Smart remove pre-check. The server looks at every local playlist and the
+// download entry so the renderer knows whether deleting the file is safe.
+export async function trackRemovalInfo({ playlistId = '', remotePlaylistId = '', trackId } = {}) {
+  const params = new URLSearchParams();
+  params.set('trackId', String(trackId || ''));
+  if (playlistId) params.set('playlistId', String(playlistId));
+  const remoteId = normalizeRemotePlaylistId(remotePlaylistId);
+  if (remoteId) params.set('remotePlaylistId', remoteId);
+  return api.get(`/api/track-removal?${params.toString()}`);
+}
+
+// Delete an owned playlist that has no local mirror. The server verifies
+// ownership with the saved session before calling YouTube.
+export async function deleteAccountPlaylist(remoteId) {
+  const id = normalizeRemotePlaylistId(remoteId);
+  if (!id) throw new Error('Playlist not found');
+  return api.del(`/api/playlists/remote/${encodeURIComponent(id)}?remote=1`);
+}
+
+// Pull the linked YouTube Music playlist and merge it into the local copy.
+// The server returns `stale: true` when a local write landed during the fetch;
+// the renderer also discards the result if a library reload (account change)
+// happened while the request was in flight.
+export async function syncPlaylist(id) {
+  const playlist = state.library.playlists.find((entry) => entry.id === id);
+  if (!playlist || playlist.syncMode === 'off') return null;
+  if (playlistAccountMismatch(playlist)) throw lockedPlaylistError(playlist);
+  const revision = libraryRevision;
+  try {
+    const result = await api.post(`/api/playlists/${encodeURIComponent(id)}/sync`, {});
+    if (revision !== libraryRevision) return { ...result, stale: true };
+    // The pull may have been in flight when a drag started. Applying it now
+    // would replace the rows under the pointer, so keep the local order and let
+    // the caller retry after the reorder queue drains.
+    if (isPlaylistEditing(id)) return { ...result, stale: true };
+    if (result?.stale) return result;
+    if (result?.playlist) Object.assign(playlist, result.playlist);
+    if (result?.changed) emit('library:changed');
+    return result;
+  } catch (error) {
+    if (error?.status === 401) {
+      loadAccount()
+        .then(() => emit('account:expired', state.account))
+        .catch(() => {});
+    }
+    throw error;
+  }
+}
+
+export async function saveRemotePlaylist(page, saved) {
+  const remotePlaylistId = String(page?.remotePlaylistId || '');
+  if (!remotePlaylistId) {
+    const error = new Error('This playlist does not have a YouTube Music id');
+    error.code = 'local';
+    throw error;
+  }
+  const index = state.library.playlists.findIndex((entry) => entry.remotePlaylistId === remotePlaylistId);
+  const revision = libraryRevision;
+  const existing = index >= 0 ? state.library.playlists[index] : null;
+  const previousOwned = existing ? Boolean(existing.remoteOwned) : false;
+  const previousSaved = existing ? Boolean(existing.remoteSaved) : false;
+  // An owned page can be mirrored locally without calling YouTube's save
+  // endpoint (which rejects playlists the account already owns). Upgrade an
+  // older read-only mirror so its edit actions become available.
+  let upgraded = false;
+  if (saved && existing && isOwnedPlaylistPage(page) && !existing.remoteOwned) {
+    existing.remoteOwned = true;
+    existing.remoteSaved = true;
+    upgraded = true;
+  }
+  let mirror = existing;
+  if (saved && !existing) {
+    const now = Date.now();
+    const tracks = Array.isArray(page.tracks) ? page.tracks.slice() : [];
+    mirror = {
+      id: makeLocalPlaylistId(),
+      name: page.title || 'Playlist',
+      description: page.description || '',
+      thumb: page.thumb || '',
+      tracks,
+      syncMode: 'remote',
+      origin: 'youtube',
+      remoteAccountId: state.account.email || '',
+      remotePlaylistId,
+      remoteOwned: isOwnedPlaylistPage(page),
+      remoteSaved: true,
+      syncedTrackIds: tracks.filter((track) => isTrackId(track?.id)).map((track) => track.id),
+      lastSyncedAt: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.library.playlists.unshift(mirror);
+  } else if (!saved && existing) {
+    state.library.playlists.splice(index, 1);
+    mirror = null;
+  }
+  const created = saved && !existing ? mirror : null;
+  emit('library:changed');
+  try {
+    const result = await api.post('/api/saved/playlist', {
+      localId: mirror?.id || '',
+      remotePlaylistId,
+      saved: Boolean(saved),
+      playlist: {
+        name: page.title || 'Playlist',
+        description: page.description || '',
+        thumb: page.thumb || '',
+        tracks: Array.isArray(page.tracks) ? page.tracks : [],
+        remoteOwned: isOwnedPlaylistPage(page),
+      },
+    });
+    const savedPlaylist = result?.playlist || null;
+    if (saved && savedPlaylist && mirror) Object.assign(mirror, savedPlaylist);
+    return { saved: Boolean(result?.saved ?? saved), playlist: mirror };
+  } catch (error) {
+    // Undo only this mirror. A different playlist saved or removed while
+    // YouTube was handling the request survives.
+    if (revision === libraryRevision) {
+      if (created) {
+        state.library.playlists = state.library.playlists.filter((entry) => entry.id !== created.id);
+      } else if (existing && !state.library.playlists.some((entry) => entry.id === existing.id)) {
+        const at = Math.min(Math.max(0, index), state.library.playlists.length);
+        state.library.playlists.splice(at, 0, existing);
+      }
+      if (upgraded && existing) {
+        existing.remoteOwned = previousOwned;
+        existing.remoteSaved = previousSaved;
+      }
+      emit('library:changed');
+    }
+    rethrowWrite(error);
+  }
+}
+
+export async function toggleSavedAlbum(card) {
+  const beforeIndex = state.library.savedAlbums.findIndex((entry) => entry.id === card.id);
+  const beforeEntry = beforeIndex >= 0 ? state.library.savedAlbums[beforeIndex] : null;
+  const saved = !state.savedAlbumIds.has(card.id);
+  const revision = libraryRevision;
+  if (saved) {
+    state.savedAlbumIds.add(card.id);
+    state.library.savedAlbums.unshift({ ...card, savedAt: Date.now() });
+  } else {
+    state.savedAlbumIds.delete(card.id);
+    state.library.savedAlbums = state.library.savedAlbums.filter((entry) => entry.id !== card.id);
+  }
+  emit('library:changed');
+  try {
+    const result = await api.post('/api/saved/album', { album: card, saved });
+    return Boolean(result?.saved ?? saved);
+  } catch (error) {
+    // Undo only this album; a different save that landed meanwhile survives.
+    if (revision === libraryRevision) {
+      if (saved) {
+        state.library.savedAlbums = state.library.savedAlbums.filter((entry) => entry.id !== card.id);
+        state.savedAlbumIds.delete(card.id);
+      } else if (
+        beforeEntry &&
+        !state.library.savedAlbums.some((entry) => entry.id === card.id)
+      ) {
+        const at = Math.min(Math.max(0, beforeIndex), state.library.savedAlbums.length);
+        state.library.savedAlbums.splice(at, 0, beforeEntry);
+        state.savedAlbumIds.add(card.id);
+      }
+      emit('library:changed');
+    }
+    rethrowWrite(error);
+  }
+}
+
+export async function toggleSavedArtist(card) {
+  const beforeIndex = state.library.savedArtists.findIndex((entry) => entry.id === card.id);
+  const beforeEntry = beforeIndex >= 0 ? state.library.savedArtists[beforeIndex] : null;
+  const saved = !state.savedArtistIds.has(card.id);
+  const revision = libraryRevision;
+  if (saved) {
+    state.savedArtistIds.add(card.id);
+    state.library.savedArtists.unshift({ ...card, savedAt: Date.now() });
+  } else {
+    state.savedArtistIds.delete(card.id);
+    state.library.savedArtists = state.library.savedArtists.filter((entry) => entry.id !== card.id);
+  }
+  emit('library:changed');
+  try {
+    const result = await api.post('/api/saved/artist', { artist: card, saved });
+    return Boolean(result?.saved ?? saved);
+  } catch (error) {
+    // Undo only this artist; a different follow that landed meanwhile survives.
+    if (revision === libraryRevision) {
+      if (saved) {
+        state.library.savedArtists = state.library.savedArtists.filter((entry) => entry.id !== card.id);
+        state.savedArtistIds.delete(card.id);
+      } else if (
+        beforeEntry &&
+        !state.library.savedArtists.some((entry) => entry.id === card.id)
+      ) {
+        const at = Math.min(Math.max(0, beforeIndex), state.library.savedArtists.length);
+        state.library.savedArtists.splice(at, 0, beforeEntry);
+        state.savedArtistIds.add(card.id);
+      }
+      emit('library:changed');
+    }
+    rethrowWrite(error);
+  }
+}
+
+export async function queuePlaylistDownloads(tracks, options = {}) {
+  const remotePlaylistId = normalizeRemotePlaylistId(options.remotePlaylistId);
+  const revision = libraryRevision;
+  let created = null;
+  let playlist = options.playlistId
+    ? state.library.playlists.find((entry) => entry.id === options.playlistId) || null
+    : null;
+  if (!playlist && remotePlaylistId) {
+    playlist = state.library.playlists.find(
+      (entry) => normalizeRemotePlaylistId(entry.remotePlaylistId) === remotePlaylistId
+    ) || null;
+  }
+  if (!playlist && options.page) {
+    playlist = addDownloadMirror(options.page);
+    created = playlist;
+    if (created) emit('library:changed');
+  }
+  if (playlist && playlistAccountMismatch(playlist)) throw lockedPlaylistError(playlist);
+  try {
+    const result = await api.post('/api/downloads/batch', {
+      tracks: Array.isArray(tracks) ? tracks : [],
+      playlistId: options.playlistId || playlist?.id || '',
+      playlistTitle: options.playlistTitle || playlist?.name || '',
+      batchId: options.batchId || playlist?.id || '',
+      batchTitle: options.batchTitle || playlist?.name || '',
+      localId: playlist?.id || '',
+      remotePlaylistId,
+      playlist: options.page
+        ? {
+            name: options.page.title || options.page.name || 'Playlist',
+            description: options.page.description || '',
+            thumb: options.page.thumb || '',
+            remoteOwned: isOwnedPlaylistPage(options.page),
+          }
+        : undefined,
+    });
+    if (result?.playlist && revision === libraryRevision) {
+      const returned = result.playlist;
+      if (created && returned.id !== created.id) {
+        state.library.playlists = state.library.playlists.filter((entry) => entry.id !== created.id);
+      }
+      const existing =
+        state.library.playlists.find((entry) => entry.id === returned.id) ||
+        state.library.playlists.find(
+          (entry) =>
+            returned.remotePlaylistId &&
+            normalizeRemotePlaylistId(entry.remotePlaylistId) ===
+              normalizeRemotePlaylistId(returned.remotePlaylistId)
+        );
+      if (existing) Object.assign(existing, returned);
+      else state.library.playlists.unshift(returned);
+      emit('library:changed');
+    }
+    await refreshDownloads();
+    return result;
+  } catch (error) {
+    if (created && revision === libraryRevision) {
+      state.library.playlists = state.library.playlists.filter((entry) => entry.id !== created.id);
+      emit('library:changed');
+    }
+    throw error;
+  }
+}
+
+export async function cancelAllDownloads() {
+  const result = await api.del('/api/downloads/batch');
+  await refreshDownloads();
+  return result;
+}
+
+export async function deleteDownload(id) {
+  const result = await api.del(`/api/downloads/${encodeURIComponent(id)}`);
+  await refreshDownloads();
+  return result;
+}
+
+export async function deleteDownloads(ids) {
+  const list = (Array.isArray(ids) ? ids : []).map((id) => String(id || '')).filter(Boolean);
+  if (!list.length) return { deleted: 0, cancelled: 0 };
+  const result = await api.post('/api/downloads/remove', { ids: list });
+  await refreshDownloads();
+  return result;
+}
+
+function downloadsSignature(list) {
+  return (list || [])
+    .map((entry) =>
+      [
+        entry.id,
+        entry.status,
+        Math.round(entry.progress || 0),
+        entry.size || 0,
+        entry.exists ? 1 : 0,
+        entry.active ? 1 : 0,
+        entry.queued ? 1 : 0,
+        entry.position || 0,
+        entry.error || '',
+        entry.cover || '',
+      ].join(':')
+    )
+    .join('|');
+}
+
+const previousDownloadStatus = new Map();
+let downloadsRequest = null;
+
+export async function refreshDownloads() {
+  if (downloadsRequest) return downloadsRequest;
+  downloadsRequest = (async () => {
+    try {
+      let list = await api.get('/api/downloads');
+      const needsRetry = list.some(
+        (entry) =>
+          entry.status === 'completed' &&
+          entry.exists === false &&
+          (previousDownloadStatus.get(entry.id) === 'downloading' ||
+            previousDownloadStatus.get(entry.id) === 'queued')
+      );
+      if (needsRetry) {
+        await new Promise((resolve) => setTimeout(resolve, 750));
+        list = await api.get('/api/downloads');
+      }
+      const changed = downloadsSignature(list) !== downloadsSignature(state.downloads);
+      state.downloads = list;
+      state.library.downloads = list;
+      previousDownloadStatus.clear();
+      for (const entry of list) previousDownloadStatus.set(entry.id, entry.status);
+      if (changed) emit('downloads:changed', list);
+      return list;
+    } catch {
+      return state.downloads;
+    } finally {
+      downloadsRequest = null;
+    }
+  })();
+  return downloadsRequest;
+}
+
+export function addSearchHistory(query) {
+  const value = String(query || '').trim();
+  if (!value) return;
+  const history = [value, ...state.search.history.filter((entry) => entry.toLowerCase() !== value.toLowerCase())].slice(0, 8);
+  state.search.history = history;
+  localStorage.setItem('jb.searchHistory', JSON.stringify(history));
+}
+
+export function removeSearchHistory(query) {
+  state.search.history = state.search.history.filter((entry) => entry !== query);
+  localStorage.setItem('jb.searchHistory', JSON.stringify(state.search.history));
+}
+
+function reorderRouteKey(route) {
+  if (route?.name === 'local-playlist') return `local:${route.params?.id || ''}`;
+  if (route?.name === 'playlist') {
+    return `page:${String(route.params?.id || '').replace(/^VL/, '')}`;
+  }
+  return '';
+}
+
+function applyRoute(route) {
+  const previous = reorderRouteKey(state.route);
+  const next = reorderRouteKey(route);
+  state.route = route;
+  if (previous !== next) clearPlaylistReorderUnlocked();
+}
+
+export function setRoute(route, { push = true, replace = false } = {}) {
+  applyRoute(route);
+  if (push) {
+    state.navStack = state.navStack.slice(0, state.navIndex + 1);
+    state.navStack.push(route);
+    state.navIndex = state.navStack.length - 1;
+  } else if (replace) {
+    state.navStack = state.navStack.slice(0, state.navIndex + 1);
+    state.navStack[state.navIndex] = route;
+  }
+  emit('route:changed', route);
+}
+
+export function goBack() {
+  if (state.navIndex <= 0) return false;
+  state.navIndex -= 1;
+  applyRoute(state.navStack[state.navIndex]);
+  emit('route:changed', state.route);
+  return true;
+}
+
+export function goForward() {
+  if (state.navIndex >= state.navStack.length - 1) return false;
+  state.navIndex += 1;
+  applyRoute(state.navStack[state.navIndex]);
+  emit('route:changed', state.route);
+  return true;
+}

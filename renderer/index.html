@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https:; font-src 'self' data:;">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Just Beat</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="panel-open">
+  <div class="titlebar" id="titlebar">
+    <div class="titlebar-left">
+      <img src="assets/icon.png" alt="" class="titlebar-icon">
+      <span class="titlebar-name">Just Beat</span>
+      <span class="titlebar-tag">Desktop</span>
+    </div>
+    <div class="titlebar-drag"></div>
+    <div class="window-controls">
+      <button class="win-btn" data-win="minimize" title="Minimize"><span data-icon="minimize" data-icon-size="13"></span></button>
+      <button class="win-btn" data-win="maximize" title="Maximize"><span data-icon="maximize" data-icon-size="13"></span></button>
+      <button class="win-btn close" data-win="close" title="Close"><span data-icon="close" data-icon-size="13"></span></button>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand-block">
+        <img class="brand-logo" src="assets/icon.png" alt="Just Beat">
+        <div class="brand-text"><strong>Just Beat</strong><span>for Windows</span></div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item" data-nav="home" data-action="nav-home"><span data-icon="home" data-icon-size="19"></span><span>Home</span></button>
+        <button class="nav-item" data-nav="explore" data-action="nav-explore"><span data-icon="compass" data-icon-size="19"></span><span>Explore</span></button>
+        <button class="nav-item" data-nav="search" data-action="nav-search"><span data-icon="search" data-icon-size="19"></span><span>Search</span></button>
+        <button class="nav-item" data-nav="library" data-action="nav-library"><span data-icon="library" data-icon-size="19"></span><span>Library</span></button>
+      </nav>
+
+      <div class="side-divider"></div>
+      <button class="nav-item liked-nav" id="navLiked" data-action="nav-liked"><span data-icon="heart" data-icon-size="19"></span><span>Liked songs</span></button>
+
+      <div class="side-section">
+        <div class="side-label"><span>Your playlists</span><button class="side-add" id="newPlaylistBtn" data-action="new-playlist" title="New playlist"><span data-icon="plus" data-icon-size="15"></span></button></div>
+        <div id="playlistNav" class="playlist-nav"><span class="side-empty">No playlists yet</span></div>
+      </div>
+
+      <div class="sidebar-bottom">
+        <button class="nav-item" data-nav="downloads" data-action="nav-downloads"><span data-icon="download" data-icon-size="19"></span><span>Downloads</span></button>
+        <button class="nav-item" data-nav="settings" data-action="nav-settings"><span data-icon="settings" data-icon-size="19"></span><span>Settings</span></button>
+        <div id="sidebarStats" class="sidebar-stats"></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="nav-arrows">
+          <button class="icon-btn" id="backBtn" title="Back"><span data-icon="chevronLeft" data-icon-size="19"></span></button>
+          <button class="icon-btn" id="forwardBtn" title="Forward"><span data-icon="chevronRight" data-icon-size="19"></span></button>
+        </div>
+        <div class="search-wrap">
+          <div class="search-box">
+            <span data-icon="search" data-icon-size="17"></span>
+            <input id="globalSearch" placeholder="Search songs, albums, artists…" autocomplete="off" spellcheck="false" aria-label="Search">
+            <button id="searchClear" class="search-clear hidden" title="Clear search"><span data-icon="close" data-icon-size="14"></span></button>
+            <kbd>/</kbd>
+          </div>
+          <div id="suggestions" class="suggestions"></div>
+        </div>
+        <div class="top-actions">
+          <button class="top-pill" data-action="nav-explore"><span data-icon="sparkles" data-icon-size="16"></span>Explore</button>
+          <div class="avatar" title="Local profile">JB</div>
+        </div>
+      </header>
+      <div id="view" class="view"></div>
+    </main>
+
+    <aside id="nowPanel" class="now-panel">
+      <div class="panel-head">
+        <span>Now playing</span>
+        <div class="panel-head-actions">
+          <button class="text-btn" id="panelQueue" title="Open queue">Queue</button>
+          <button class="icon-btn" id="panelClose" title="Hide panel"><span data-icon="close" data-icon-size="16"></span></button>
+        </div>
+      </div>
+      <div class="panel-scroll">
+        <div class="panel-art"><img id="panelArt" class="art" alt=""><span class="panel-art-fallback art-fallback" data-icon="music" data-icon-size="48"></span></div>
+        <h2 id="panelTitle">Nothing playing</h2>
+        <p id="panelArtist">Your library is ready</p>
+        <button id="panelAlbum" class="panel-album hidden"></button>
+        <div id="panelTabs" class="panel-tabs">
+          <button data-ptab="lyrics" class="active">Lyrics</button>
+          <button data-ptab="queue">Queue</button>
+          <button data-ptab="related">Related</button>
+        </div>
+        <div id="panelBody" class="panel-body"></div>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="player" id="player">
+    <div class="player-track" id="pbTrackInfo">
+      <div class="pb-art"><img id="pbArt" class="art" alt=""><span class="pb-art-fallback art-fallback" data-icon="music" data-icon-size="22"></span></div>
+      <div class="pb-text"><div id="pbTitle">Nothing playing</div><div id="pbArtist">Pick a song from your library</div></div>
+      <button class="icon-btn" id="pbLike" title="Like"><span data-icon="heart" data-icon-size="18"></span></button>
+      <button class="icon-btn" id="pbMore" data-action="player-menu" title="More options" aria-haspopup="menu"><span data-icon="more" data-icon-size="18"></span></button>
+    </div>
+    <div class="player-center">
+      <div class="player-controls">
+        <button class="icon-btn" id="pbShuffle" title="Shuffle"><span data-icon="shuffle" data-icon-size="18"></span></button>
+        <button class="icon-btn" id="pbPrev" title="Previous"><span data-icon="prev" data-icon-size="20"></span></button>
+        <button class="play-main" id="pbPlay" title="Play"><span data-icon="play" data-icon-size="22"></span></button>
+        <button class="icon-btn" id="pbNext" title="Next"><span data-icon="next" data-icon-size="20"></span></button>
+        <button class="icon-btn" id="pbRepeat" title="Repeat"><span data-icon="repeat" data-icon-size="18"></span></button>
+      </div>
+      <div class="player-progress">
+        <span id="pbCurrent">0:00</span>
+        <input id="pbSeek" class="range" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek">
+        <span id="pbDuration">0:00</span>
+      </div>
+    </div>
+    <div class="player-right">
+      <button class="icon-btn" id="pbLyrics" title="Lyrics"><span data-icon="mic" data-icon-size="18"></span></button>
+      <button class="icon-btn" id="pbQueue" title="Queue"><span data-icon="queue" data-icon-size="18"></span></button>
+      <div class="volume-control">
+        <button class="icon-btn" id="pbMute" title="Mute"><span data-icon="volume" data-icon-size="18"></span></button>
+        <input id="pbVolume" class="range volume" type="range" min="0" max="1" step="0.01" value="0.8" aria-label="Volume">
+      </div>
+      <button class="icon-btn" id="pbExpand" title="Open full player"><span data-icon="expand" data-icon-size="18"></span></button>
+    </div>
+  </footer>
+
+  <div id="fullPlayer" class="full-player hidden"></div>
+  <div id="menuRoot" class="menu-root"></div>
+  <div id="modalRoot" class="modal-root"></div>
+  <div id="toastRoot" class="toast-root" aria-live="polite" aria-atomic="false"></div>
+  <audio id="audio" preload="auto"></audio>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

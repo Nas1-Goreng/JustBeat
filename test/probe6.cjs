@@ -1,0 +1,20 @@
+﻿const { Innertube } = require("youtubei.js");
+const dump = (label, o) => console.log(label, require("util").inspect(o, {depth:3, breakLength:160}).slice(0,1600));
+(async () => {
+  const yt = await Innertube.create({ lang: "en", location: "US" });
+  const album = await yt.music.getAlbum("MPREb_cyHcIte7au5");
+  console.log("ALBUM keys", Object.keys(album));
+  dump("header", {type: album.header?.type, title: album.header?.title?.toString?.(), subtitle: album.header?.subtitle?.toString?.(), thumb: album.header?.thumbnail});
+  console.log("contents", album.contents?.length);
+  const first = album.contents?.[0];
+  dump("first", {type:first?.type, title:first?.title?.toString?.(), id:first?.id, item_type:first?.item_type, artists:first?.artists?.map?.(a=>({name:a.name,id:a.channel_id})), album:first?.album?.name, duration:first?.duration?.text, thumb:first?.thumbnail});
+  console.log("sections", album.sections?.length, album.sections?.map?.(s=>s.type));
+  const pl = await yt.music.getPlaylist("VLPLA9LMosdHfKs_GCr2qojxYxC0IhTDki_F");
+  console.log("PLAYLIST keys", Object.keys(pl), "items", pl.items?.length, "contents", pl.contents?.length);
+  dump("pl header", {title: pl.header?.title?.toString?.(), subtitle: pl.header?.subtitle?.toString?.(), thumb: pl.header?.thumbnail});
+  dump("pl first", {type:pl.items?.[0]?.type, title:pl.items?.[0]?.title?.toString?.(), id:pl.items?.[0]?.id, item_type:pl.items?.[0]?.item_type, artists:pl.items?.[0]?.artists?.map?.(a=>a.name), duration:pl.items?.[0]?.duration?.text});
+  const ar = await yt.music.getArtist("UCmgZQKtCNl4imTgMN3f68yg");
+  console.log("ARTIST keys", Object.keys(ar), "sections", ar.sections?.length);
+  dump("ar header", {title: ar.header?.title?.toString?.(), subtitle: ar.header?.subtitle?.toString?.(), thumb: ar.header?.thumbnail, desc: ar.header?.description?.toString?.()?.slice(0,80)});
+  for (const s of (ar.sections||[]).slice(0,4)) console.log("AR SEC", s.type, s.title?.toString?.(), s.contents?.length, s.items?.length);
+})().catch(e => console.error("FAIL", e));

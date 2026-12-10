@@ -1,0 +1,152 @@
+# ==========================================================================
+# Just Beat Desktop - Git ignore rules
+#
+# Written for desktop-app/ as a standalone public repository root. The same
+# patterns also work while desktop-app is a subfolder of a larger repository.
+#
+# Source stays versioned: main.js, server.js, preload.js, pack.mjs, lib/,
+# renderer/, test/ probes, package.json, package-lock.json, build/icon.ico and
+# the renderer assets are all intentionally NOT ignored.
+# ==========================================================================
+
+# --------------------------------------------------------------------------
+# Dependencies
+# --------------------------------------------------------------------------
+node_modules/
+.npm/
+.pnp
+.pnp.*
+.yarn/cache/
+.yarn/unplugged/
+.yarn/build-state.yml
+.yarn/install-state.gz
+
+# --------------------------------------------------------------------------
+# Build output and packaged Electron app
+# --------------------------------------------------------------------------
+dist/
+out/
+release/
+build/output/
+
+# electron-builder / electron-packager metadata
+*.blockmap
+latest.yml
+latest-mac.yml
+latest-linux.yml
+builder-debug.yml
+builder-effective-config.yaml
+
+# Unpacked release folders, in case one is copied next to the source
+/Just Beat-Desktop-Windows/
+
+# Code coverage and test reports (test/ probes themselves stay tracked)
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+
+# --------------------------------------------------------------------------
+# Installers, archives and packaged binaries
+#
+# The one exception is tools/yt-dlp.exe: playback, downloads, npm run pack and
+# pack.mjs all require it, and it is ~23.6 MB (below GitHub's 100 MB limit), so
+# it is intentionally tracked for a self-contained build. If you prefer a
+# leaner repository, add "/tools/yt-dlp.exe" at the end of this file and add a
+# download step to the README instead.
+# --------------------------------------------------------------------------
+*.exe
+!tools/yt-dlp.exe
+*.msi
+*.msix
+*.appx
+*.dmg
+*.pkg
+*.deb
+*.rpm
+*.AppImage
+*.snap
+*.asar
+*.zip
+*.7z
+*.tar.gz
+
+# --------------------------------------------------------------------------
+# Secrets and credentials
+# --------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.secret
+credentials*.json
+secrets*.json
+service-account*.json
+
+# --------------------------------------------------------------------------
+# Local app data (the shipped app normally writes these to %APPDATA%\Just Beat)
+# --------------------------------------------------------------------------
+/library.json
+/window-state.json
+/account-playlists-cache.json
+/account.bin
+/discord.bin
+covers/
+image-cache/
+audio-cache/
+downloads/
+*.part
+
+# Temporary yt-dlp cookie files. Keep this narrow so a future lib/cookies.js
+# source file is not hidden.
+cookies.txt
+*cookies*.txt
+just-beat-cookies-*/
+
+# --------------------------------------------------------------------------
+# Logs and temporary files
+# --------------------------------------------------------------------------
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+logs/
+*.out
+*.tmp
+.tmp/
+tmp/
+temp/
+.cache/
+*.orig
+*.rej
+*.bak
+
+# --------------------------------------------------------------------------
+# OS and editor files
+# --------------------------------------------------------------------------
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Thumbs.db:encryptable
+desktop.ini
+Desktop.ini
+$RECYCLE.BIN/
+.vscode/
+.idea/
+*.iml
+.vs/
+*.suo
+*.user
+*.swp
+*.swo
+*~

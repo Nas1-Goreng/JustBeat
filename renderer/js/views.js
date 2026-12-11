@@ -2362,6 +2362,20 @@ export function viewSettings() {
     </section>
 
     <section class="settings-card">
+      <h2>${icon('swap', 18)} Data & Backup</h2>
+      <div class="setting-row">
+        <div class="setting-text">
+          <strong>Library backup</strong>
+          <span>Exports playlists, likes, history, and settings. Logins and downloaded audio files are NOT included.</span>
+        </div>
+        <div class="setting-control backup-actions">
+          <button class="btn ghost small" data-action="export-data">${icon('download', 15)} Export Backup</button>
+          <button class="btn ghost small" data-action="import-data">${icon('upload', 15)} Import Backup</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="settings-card">
       <h2>${icon('wave', 18)} Your listening</h2>
       <div class="stats-grid">
         <div class="stat-box"><strong>${state.stats.plays || 0}</strong><span>tracks played</span></div>
@@ -2382,6 +2396,7 @@ export function viewSettings() {
         <strong>Just Beat</strong>
         <span>Version ${esc(state.version)} · Windows x64</span>
         <span>A desktop YouTube Music client for Windows.</span>
+        <button type="button" class="text-btn about-check" data-action="check-for-updates">Check for Updates</button>
       </div></div>
       <p class="fine-print">Built with Electron and YouTube Music. Not affiliated with YouTube or Google. Music streams are provided by YouTube; please respect the rights of artists and rights holders.</p>
     </section>

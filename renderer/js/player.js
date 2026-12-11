@@ -10,6 +10,7 @@ let sourceNode = null;
 let compressor = null;
 let filters = [];
 let preamp = null;
+let masterGain = null;
 let lastPositionSync = 0;
 let statsTimer = null;
 let volumeTimer = null;
@@ -19,6 +20,9 @@ const MAX_STREAM_FAILURES = 3;
 let streamFailures = 0;
 let skipTimer = null;
 let lastDiscordPresenceSync = 0;
+// Extra gate for automatic queue advances (ended, stream-error skip). The sleep
+// timer uses it to keep the next song from starting while it is stopping.
+let autoAdvanceGuard = null;
 
 function syncDiscordPlayback(force = false) {
   if (!state.discord.loggedIn) return;
@@ -46,6 +50,7 @@ function ensureGraph() {
     return filter;
   });
   preamp = audioContext.createGain();
+  masterGain = audioContext.createGain();
   sourceNode.connect(compressor);
   let node = compressor;
   for (const filter of filters) {
@@ -53,7 +58,17 @@ function ensureGraph() {
     node = filter;
   }
   node.connect(preamp);
-  preamp.connect(audioContext.destination);
+  preamp.connect(masterGain);
+  masterGain.connect(audioContext.destination);
+  // Before the graph existed the element volume was the real output level.
+  // Adopt it once, then pin the element to unity so the volume slider and the
+  // sleep timer's fade are applied exactly once by the master gain.
+  state.player.volume = Math.max(0, Math.min(1, Number(audio.volume)));
+  state.player.muted = Boolean(audio.muted);
+  audio.volume = 1;
+  audio.muted = false;
+  applyOutputVolume();
+  emit('player:volume', state.player.volume);
   applyEqualizer();
 }
 
@@ -75,14 +90,26 @@ function applyEqualizer() {
   compressor.release.setTargetAtTime(0.25, audioContext.currentTime, 0.05);
 }
 
+// One output stage for the volume slider and the sleep timer's fade. Before the
+// Web Audio graph exists the element's own volume is used; afterwards the master
+// gain owns the level and the element stays at unity.
+function applyOutputVolume() {
+  const effective = state.player.muted ? 0 : state.player.volume;
+  if (masterGain && audioContext) {
+    masterGain.gain.setTargetAtTime(effective, audioContext.currentTime, 0.01);
+    return;
+  }
+  audio.volume = state.player.volume;
+  audio.muted = state.player.muted;
+}
+
 export function setVolume(value, save = true) {
   const volume = Math.max(0, Math.min(1, Number(value)));
   state.player.volume = volume;
-  audio.volume = volume;
   if (volume > 0 && state.player.muted) {
     state.player.muted = false;
-    audio.muted = false;
   }
+  applyOutputVolume();
   emit('player:volume', volume);
   if (save) {
     clearTimeout(volumeTimer);
@@ -92,9 +119,23 @@ export function setVolume(value, save = true) {
   }
 }
 
+// Fade steps move the slider and the graph together, but never unmute a muted
+// player and never persist the temporary level to settings.
+export function setFadeVolume(value) {
+  const volume = Math.max(0, Math.min(1, Number(value)));
+  state.player.volume = volume;
+  applyOutputVolume();
+  emit('player:volume', volume);
+}
+
+export function getVolume() {
+  if (masterGain && audioContext) return state.player.volume;
+  return Number.isFinite(audio.volume) ? audio.volume : state.player.volume;
+}
+
 export function toggleMute() {
   state.player.muted = !state.player.muted;
-  audio.muted = state.player.muted;
+  applyOutputVolume();
   emit('player:volume', state.player.volume);
   patchSettings({ muted: state.player.muted }).catch(() => {});
 }
@@ -511,6 +552,18 @@ export function toggle() {
 }
 
 export function next(auto = false) {
+  if (auto && autoAdvanceGuard) {
+    let blocked = false;
+    try {
+      blocked = autoAdvanceGuard() === true;
+    } catch (error) {
+      console.warn('[player] Auto-advance guard failed:', error.message);
+    }
+    if (blocked) {
+      pause();
+      return;
+    }
+  }
   const { queue, index, repeat, shuffle } = state.player;
   if (!queue.length) return;
   if (auto && repeat === 'one') {
@@ -687,6 +740,20 @@ export function getCurrent() {
   return state.player.current;
 }
 
+// Track-end guards run before auto-advance. Returning true means the guard
+// consumed the event, so the queue must not move on (the sleep timer uses this).
+const trackEndGuards = new Set();
+
+export function addTrackEndGuard(guard) {
+  if (typeof guard !== 'function') return () => {};
+  trackEndGuards.add(guard);
+  return () => trackEndGuards.delete(guard);
+}
+
+export function setAutoAdvanceGuard(guard) {
+  autoAdvanceGuard = typeof guard === 'function' ? guard : null;
+}
+
 audio.addEventListener('timeupdate', () => {
   state.player.time = audio.currentTime;
   state.player.duration = Number.isFinite(audio.duration) ? audio.duration : state.player.duration;
@@ -746,7 +813,15 @@ audio.addEventListener('playing', () => {
 
 audio.addEventListener('ended', () => {
   addListeningSeconds(Math.min(state.player.duration || 0, 120));
-  next(true);
+  let handled = false;
+  for (const guard of [...trackEndGuards]) {
+    try {
+      if (guard() === true) handled = true;
+    } catch (error) {
+      console.warn('[player] Track end guard failed:', error.message);
+    }
+  }
+  if (!handled) next(true);
 });
 
 audio.addEventListener('error', () => {
@@ -821,6 +896,9 @@ audio.addEventListener('error', () => {
 });
 
 audio.addEventListener('volumechange', () => {
+  // Once the Web Audio graph is active the element stays at unity and
+  // state.player is the single source of truth for level and mute.
+  if (masterGain) return;
   state.player.muted = audio.muted;
   state.player.volume = audio.volume;
   emit('player:volume', audio.volume);
@@ -840,8 +918,7 @@ statsTimer = setInterval(() => {
 }, 15000);
 
 export function initPlayer() {
-  audio.volume = state.player.volume;
-  audio.muted = state.player.muted;
+  applyOutputVolume();
   setPlaybackRate(state.settings.playbackRate);
   if (state.player.current) {
     updateMediaSession(state.player.current);

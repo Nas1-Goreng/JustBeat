@@ -2,6 +2,7 @@
 
 const path = require('path');
 const fs = require('fs');
+const { exec } = require('child_process');
 const {
   app,
   BrowserWindow,
@@ -16,12 +17,31 @@ const {
   safeStorage,
 } = require('electron');
 
+const { autoUpdater } = require('electron-updater');
+
 const { Store } = require('./lib/store');
 const { DownloadManager } = require('./lib/downloads');
 const account = require('./lib/account');
 const discord = require('./lib/discord');
 const music = require('./lib/ytmusic');
 const { startServer } = require('./server');
+
+// A terminal that launched the app can close its stdout/stderr pipe. Swallow the
+// resulting EPIPE instead of letting a log line become an uncaught exception.
+for (const stream of [process.stdout, process.stderr]) {
+  stream?.on('error', () => {});
+}
+
+autoUpdater.autoDownload = false;
+autoUpdater.autoInstallOnAppQuit = true;
+
+// Test builds and probes set MOCK_OS_POWER=true (or pass --mock-os-power) so the
+// sleep timer's Sleep/Shutdown actions are logged but never reach the OS.
+const MOCK_OS_POWER =
+  process.env.MOCK_OS_POWER === 'true' || process.argv.includes('--mock-os-power');
+if (MOCK_OS_POWER) {
+  console.log('[system-power] Mock mode enabled; OS power commands will only be logged.');
+}
 
 const AUTH_PARTITION = 'persist:ytmusic-auth';
 const LOGIN_URL =
@@ -42,6 +62,16 @@ let loginWindow = null;
 let loginPromise = null;
 let loginState = null;
 let loginSuccessHandled = false;
+let autoUpdaterStarted = false;
+let updateProgressKey = -1;
+const updateState = {
+  status: 'idle',
+  version: '',
+  releaseName: '',
+  releaseNotes: '',
+  percent: 0,
+  error: '',
+};
 
 function stateFile() {
   return path.join(app.getPath('userData'), 'window-state.json');
@@ -827,6 +857,9 @@ async function createWindow() {
       nodeIntegration: false,
       sandbox: false,
       spellcheck: false,
+      // The sleep timer must fire while the window is minimized or occluded;
+      // Chromium's background timer throttling would delay it.
+      backgroundThrottling: false,
     },
   });
 
@@ -929,6 +962,107 @@ async function boot() {
   }
 }
 
+function updateSnapshot() {
+  return { ...updateState, currentVersion: app.getVersion() };
+}
+
+function pushUpdateEvent(type, payload = {}) {
+  send('updates:event', { type, ...payload, currentVersion: app.getVersion() });
+}
+
+function normalizeReleaseNotes(notes) {
+  let text = '';
+  if (Array.isArray(notes)) {
+    text = notes
+      .map((entry) => {
+        if (!entry) return '';
+        if (typeof entry === 'string') return entry;
+        const heading = entry.version ? `v${entry.version}` : '';
+        return [heading, entry.note || entry.releaseNotes || ''].filter(Boolean).join('\n');
+      })
+      .filter(Boolean)
+      .join('\n\n');
+  } else if (notes) {
+    text = String(notes);
+  }
+  return text.slice(0, 40000);
+}
+
+function releaseInfo(info) {
+  return {
+    version: String(info?.version || ''),
+    releaseName: String(info?.releaseName || ''),
+    releaseNotes: normalizeReleaseNotes(info?.releaseNotes),
+  };
+}
+
+function initAutoUpdater() {
+  if (autoUpdaterStarted) return;
+  if (process.env.NODE_ENV === 'development' || !app.isPackaged) return;
+  autoUpdaterStarted = true;
+
+  autoUpdater.on('update-available', (info) => {
+    if (updateState.status === 'downloading' || updateState.status === 'downloaded') return;
+    const release = releaseInfo(info);
+    Object.assign(updateState, {
+      status: 'available',
+      ...release,
+      percent: 0,
+      error: '',
+    });
+    updateProgressKey = -1;
+    pushUpdateEvent('available', { info: release });
+  });
+
+  autoUpdater.on('update-not-available', (info) => {
+    if (updateState.status === 'downloading' || updateState.status === 'downloaded') return;
+    updateState.status = 'none';
+    updateState.version = String(info?.version || '');
+    updateState.percent = 0;
+    updateState.error = '';
+    pushUpdateEvent('none', { version: updateState.version });
+  });
+
+  autoUpdater.on('download-progress', (progress) => {
+    if (updateState.status === 'downloaded') return;
+    const percent = Math.max(0, Math.min(100, Math.floor(Number(progress?.percent) || 0)));
+    updateState.status = 'downloading';
+    updateState.percent = percent;
+    updateState.error = '';
+    if (percent === updateProgressKey) return;
+    updateProgressKey = percent;
+    pushUpdateEvent('progress', {
+      percent,
+      transferred: Number(progress?.transferred) || 0,
+      total: Number(progress?.total) || 0,
+    });
+  });
+
+  autoUpdater.on('update-downloaded', (info) => {
+    const release = releaseInfo(info);
+    updateState.status = 'downloaded';
+    updateState.version = release.version || updateState.version;
+    updateState.percent = 100;
+    updateState.error = '';
+    pushUpdateEvent('downloaded', { info: { version: updateState.version } });
+  });
+
+  autoUpdater.on('error', (error) => {
+    if (updateState.status === 'downloaded') return;
+    const message = error?.message || String(error);
+    const wasDownloading = updateState.status === 'downloading';
+    const retryable = wasDownloading || Boolean(updateState.version);
+    updateState.status = retryable ? 'available' : 'error';
+    updateState.error = message;
+    console.warn('[updates] Update failed:', message);
+    pushUpdateEvent('error', { message, downloading: wasDownloading });
+  });
+
+  autoUpdater.checkForUpdates().catch((error) => {
+    console.warn('[updates] Could not check for updates:', error?.message || String(error));
+  });
+}
+
 function registerMediaKeys() {
   const keys = [
     ['MediaPlayPause', 'media:playpause'],
@@ -979,6 +1113,116 @@ ipcMain.handle('shell:openExternal', async (event, url) => {
 });
 
 ipcMain.handle('app:version', () => app.getVersion());
+ipcMain.handle('app:get-version', () => app.getVersion());
+
+ipcMain.handle('app:export-data', async () => {
+  if (!store) return { success: false, error: 'unavailable' };
+  const now = new Date();
+  const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
+    now.getDate()
+  ).padStart(2, '0')}`;
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: 'Export Just Beat backup',
+    defaultPath: path.join(app.getPath('documents'), `JustBeat-Backup-${stamp}.json`),
+    filters: [{ name: 'JSON backup', extensions: ['json'] }],
+    properties: ['createDirectory', 'showOverwriteConfirmation'],
+  });
+  if (result.canceled || !result.filePath) return { canceled: true };
+  try {
+    // Flush a pending debounced save so the copy matches what is on screen.
+    store.flush();
+    if (path.resolve(result.filePath) !== path.resolve(store.file)) {
+      fs.copyFileSync(store.file, result.filePath);
+    }
+    return { success: true, filePath: result.filePath };
+  } catch (error) {
+    console.warn('[backup] Export failed:', error.message);
+    return { success: false, error: 'write-failed' };
+  }
+});
+
+ipcMain.handle('app:import-data', async () => {
+  if (!store) return { success: false, error: 'unavailable' };
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Import Just Beat backup',
+    filters: [{ name: 'JSON backup', extensions: ['json'] }],
+    properties: ['openFile'],
+  });
+  if (result.canceled || !result.filePaths[0]) return { canceled: true };
+  let raw = '';
+  try {
+    raw = fs.readFileSync(result.filePaths[0], 'utf8');
+    const data = JSON.parse(raw);
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      Array.isArray(data) ||
+      !Array.isArray(data.playlists) ||
+      !Array.isArray(data.liked)
+    ) {
+      return { success: false, error: 'invalid' };
+    }
+  } catch {
+    return { success: false, error: 'invalid' };
+  }
+  try {
+    fs.mkdirSync(path.dirname(store.file), { recursive: true });
+    const tmp = `${store.file}.tmp`;
+    fs.writeFileSync(tmp, raw, 'utf8');
+    fs.renameSync(tmp, store.file);
+    // Swap the in-memory store before its pending debounced save can write the
+    // old library over the restored file.
+    store.reload();
+    return { success: true };
+  } catch (error) {
+    console.warn('[backup] Import failed:', error.message);
+    return { success: false, error: 'write-failed' };
+  }
+});
+
+ipcMain.handle('updates:state', () => updateSnapshot());
+ipcMain.handle('updates:check', async () => {
+  if (process.env.NODE_ENV === 'development' || !app.isPackaged) {
+    return { ok: false, dev: true, version: app.getVersion() };
+  }
+  try {
+    const result = await autoUpdater.checkForUpdates();
+    return {
+      ok: true,
+      available: Boolean(result?.isUpdateAvailable),
+      version: app.getVersion(),
+      latestVersion: result?.updateInfo?.version || '',
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      version: app.getVersion(),
+      error: error?.message || String(error),
+    };
+  }
+});
+ipcMain.handle('app:start-update-download', async () => {
+  if (process.env.NODE_ENV === 'development' || !app.isPackaged) {
+    return { ok: false, dev: true };
+  }
+  if (updateState.status === 'downloading') return { ok: true, status: 'downloading' };
+  if (updateState.status === 'downloaded') return { ok: true, status: 'downloaded' };
+  updateState.status = 'downloading';
+  updateState.percent = 0;
+  updateState.error = '';
+  updateProgressKey = -1;
+  pushUpdateEvent('progress', { percent: 0 });
+  autoUpdater.downloadUpdate().catch((error) => {
+    console.warn('[updates] Download failed:', error?.message || String(error));
+  });
+  return { ok: true, status: 'downloading' };
+});
+ipcMain.handle('app:install-update', () => {
+  if (process.env.NODE_ENV === 'development' || !app.isPackaged) return false;
+  if (updateState.status !== 'downloaded') return false;
+  setImmediate(() => autoUpdater.quitAndInstall(false, true));
+  return true;
+});
 ipcMain.handle('account:status', () => accountStatus());
 ipcMain.handle('account:login', () => startLogin());
 ipcMain.handle('account:logout', () => logoutInternal());
@@ -990,6 +1234,33 @@ ipcMain.handle('discord:update-presence', (event, payload) => discord.updatePres
 ipcMain.handle('clipboard:writeText', (event, text) => {
   clipboard.writeText(String(text ?? ''));
   return true;
+});
+ipcMain.handle('app:system-power-status', () => ({
+  mocked: MOCK_OS_POWER,
+  platform: process.platform,
+}));
+ipcMain.handle('app:system-power', (event, payload) => {
+  const action = payload?.action;
+  if (action !== 'shutdown' && action !== 'sleep') {
+    return { ok: false, error: 'invalid-action' };
+  }
+  const command =
+    action === 'shutdown'
+      ? 'shutdown /s /t 0'
+      : 'rundll32.exe powrprof.dll,SetSuspendState 0,1,0';
+  if (MOCK_OS_POWER) {
+    console.log(`[Mock System Power] Would have executed: ${command}`);
+    return { ok: true, mocked: true };
+  }
+  if (process.platform !== 'win32') {
+    console.warn(`[system-power] ${action} is only supported on Windows.`);
+    return { ok: false, error: 'unsupported-platform' };
+  }
+  exec(command, { windowsHide: true }, (error) => {
+    if (error) console.warn(`[system-power] "${command}" failed:`, error.message);
+  });
+  console.log(`[system-power] Executed "${command}"`);
+  return { ok: true, action, dryRun: false };
 });
 ipcMain.handle('app:paths', () => ({
   userData: app.getPath('userData'),
@@ -1006,10 +1277,15 @@ app.on('second-instance', () => {
 
 app.on('before-quit', () => discord.shutdown());
 
-app.whenReady().then(boot).catch((error) => {
-  dialog.showErrorBox('Just Beat failed to start', error?.stack || String(error));
-  app.quit();
-});
+app.whenReady()
+  .then(async () => {
+    await boot();
+    initAutoUpdater();
+  })
+  .catch((error) => {
+    dialog.showErrorBox('Just Beat failed to start', error?.stack || String(error));
+    app.quit();
+  });
 
 app.on('window-all-closed', () => {
   app.quit();

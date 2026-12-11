@@ -1,4 +1,110 @@
-# Just Beat — 2026-12-10 change notes
+# Just Beat — 2026-12-11 change notes
+
+## v1.0.2 — Sleep Timer, Data & Backup and in-app updates
+
+- **New Sleep Timer.** The moon button beside the volume control opens a timer
+  with **Time**, **Tracks** and **End of queue** modes, 5m–1h presets, a live
+  "stops at" clock, optional **Fade out** (5–20 seconds) and **Finish current
+  song**. It can **Pause**, put the PC to **Sleep** or **Shut down**. Sleep and
+  shutdown need a press-and-hold start and a cancellable 10-second countdown.
+  The fade uses the player's master output gain, so it lowers the real speaker
+  level, and the timer pauses at the end of the current song instead of
+  advancing the queue.
+- **Data & Backup.** Settings → Data & Backup exports playlists, likes,
+  history, saved albums and artists, and settings to one JSON file, and imports
+  it back after a confirmation. Logins and downloaded audio are not included.
+  Import replaces `library.json` atomically and reloads the library immediately.
+- **Dynamic update pill.** The redundant Explore button in the top-right is
+  replaced by an in-app updater. When GitHub has a newer build, an amber pill
+  fades in showing `v1.0.1 → v1.0.2`; it becomes `Downloading... N%` during a
+  user-started download and then `Restart to Update`. Clicking it opens the
+  release notes with View on GitHub / Later / Update Now. Nothing downloads
+  until you ask, and Settings → About adds a manual Check for Updates button.
+- The Windows build is an NSIS installer with delta updates from the published
+  `.blockmap`. The detailed notes below cover the sleep timer and the earlier
+  1.0.1 work.
+
+## Sleep timer in detail
+
+- A moon button sits in the player bar beside the volume control and shows the
+  remaining time (`01:00`) or song count (`Tracks: 3 left`) next to it. It opens
+  a redesigned sleep timer panel: a **Sleep timer** header, three tabs
+  (**Time**, **Tracks**, **End of queue**), scrollable presets from 5 minutes to
+  1 hour, a large minutes/tracks dial, a live **Stops at** clock line, and two
+  large switches for **Finish current song** and **Fade out** (5–20 seconds,
+  default 10).
+- The action row uses compact **Pause**, **Sleep** and **Shut down** tabs. Sleep
+  and shutdown show the red warning and require a 1.4-second press-and-hold on
+  Start, then run a full-screen 10-second countdown with Cancel and Esc.
+- The timer now reliably waits for the current song to finish, fades the volume
+  and then pauses. One 250 ms tick drives the countdown, the wait-for-track-end
+  phase, the fade and the power countdown, so a missed event cannot leave audio
+  playing. The fade now runs through the player's master output gain (the same
+  path as the volume slider), so the speakers fade too, and the saved level is
+  restored after pausing.
+- The timer stops the current song before it can advance. A near-end check
+  pauses half a second before `ended`, and every automatic Next is blocked while
+  the timer is waiting, fading or counting down. Trace logs show
+  `[SleepTimer] Timer hit 0. Waiting for track end...`,
+  `[SleepTimer] Track reached end (or near end). Executing pause...`,
+  `[SleepTimer] Fading volume step: 0.42` and
+  `[SleepTimer] Fade complete. Restoring volume.`.
+- Tracks mode counts the song that is already playing and can ignore skipped
+  songs (off means only 90%-played songs count). Reopening the panel shows the
+  active timer with a Stop button.
+- System power actions are live: when the 10-second countdown reaches zero,
+  Windows shuts down or sleeps. Save your work first; Cancel or Esc aborts the
+  countdown before anything happens. There is no dry-run switch.
+- The window disables Chromium background timer throttling so a countdown stays
+  accurate while minimized, and the fade never overwrites the saved volume
+  setting.
+- Cleanup and edge-case fixes: cancelling during the fade, pausing, or changing
+  track now restores the captured volume immediately; a replacement timer clears
+  the previous interval and any live power countdown; closing the window clears
+  the tick through `pagehide`; and the panel and `normalizeConfig()` clamp 0 to a
+  1-minute / 1-track minimum (fade stays 5–20 seconds).
+- Automation can now test the full countdown safely. Launch the dev app with
+  `MOCK_OS_POWER=true` (or `--mock-os-power`): `app:system-power` only logs
+  `[Mock System Power] Would have executed: <command>` and returns
+  `{ ok:true, mocked:true }`. Real launches keep the actual Windows command and
+  there is no user-facing dry run.
+- New `test/sleep-timer-mock-power-probe.js` verifies the mocked shutdown end to
+  end (hold, 10-second countdown, toast, overlay removal), Escape cancellation,
+  one live interval after replacing a timer, the 0 → 1 clamps, and volume
+  restore on cancel, pause, track change and window close. The existing
+  `test/sleep-timer-cdp-probe.js` still cancels the countdown before it fires.
+
+## 1.0.1 — Windows installer, in-app updates and backups
+
+- Settings → Data & Backup can export the library to a JSON file and import it
+  again. A backup carries playlists, likes, history, saved albums and artists,
+  and settings. Logins and downloaded audio files are not included.
+- Import validates the file, asks for confirmation, replaces `library.json`
+  atomically and reloads the in-memory store, so a pending save from before the
+  import cannot overwrite the restored data. The renderer reloads the library
+  immediately; an invalid file is rejected with a clear message.
+- Just Beat now ships as a Windows installer instead of a portable zip.
+  `Just-Beat-Setup-1.0.1.exe` installs per-user by default, lets you choose the
+  install folder, creates Desktop and Start menu shortcuts, and shows the
+  GPL-3.0 license before installing.
+- The installer is built with `electron-builder` and uses the Just Beat icon for
+  the setup, header and uninstaller. `resources\yt-dlp.exe` ships inside the
+  installed `resources` folder.
+- Updates happen in the app. The top-right Explore pill is replaced by a hidden
+  amber update pill that fades in when GitHub has a newer version, showing
+  `v1.0.1 → v1.0.2`. Clicking it opens an in-app dialog with the version change,
+  scrollable release notes, and View on GitHub / Later / Update Now. The pill
+  shows `Downloading... N%` while the installer downloads and becomes
+  `Restart to Update` when it is ready.
+- `electron-updater` checks GitHub Releases at launch, but nothing downloads
+  until the user presses Update Now. A finished download still installs when the
+  app quits. The native "Update Ready" dialog is gone.
+- Settings → About now shows the running version from `app.getVersion()` and has
+  a Check for Updates button for a manual check. Delta downloads use the
+  `.blockmap` published next to the installer.
+- The old portable zip is retired. Install the `.exe` once and delete the old
+  extracted folder; the library in `%APPDATA%\Just Beat`, downloads in
+  `Music\Just Beat` and both encrypted sessions are kept.
 
 This build introduces Just Beat with a new amber identity. The name, executable,
 window title, About box and every screen say Just Beat, the icon is a new mark,

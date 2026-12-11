@@ -159,7 +159,16 @@ export const state = {
     context: null,
   },
   stats: { plays: 0, seconds: 0 },
-  version: '1.0.0',
+  version: '1.0.1',
+  updater: {
+    status: 'idle',
+    currentVersion: '',
+    version: '',
+    releaseName: '',
+    releaseNotes: '',
+    percent: 0,
+    error: '',
+  },
   ready: false,
 };
 

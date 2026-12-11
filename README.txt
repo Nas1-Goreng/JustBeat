@@ -1,5 +1,5 @@
 Just Beat for Windows
-Version 1.0.0 - portable build (no installer)
+Version 1.0.2 - Windows installer
 
 Just Beat is a desktop music client for Windows 10/11, built from scratch for
 YouTube Music. Browse and search YouTube Music, play albums, artists and
@@ -12,8 +12,61 @@ support the artists and rights holders.
 
 
 WHAT'S NEW IN THIS BUILD
+
+VERSION 1.0.2 HIGHLIGHTS
+- New Sleep Timer. The moon button beside the volume control offers Time,
+  Tracks and End of queue modes, an optional Fade out, Finish current song, and
+  Pause / Sleep / Shut down actions. The action row and a 5m-1h preset strip sit
+  in one redesigned panel, and the player bar shows the countdown or songs left.
+  Sleep and Shut down need a press-and-hold and a 10-second countdown that you
+  can cancel.
+- Data & Backup. Settings > Data & Backup exports your playlists, likes,
+  history, saved albums and artists, and settings to one JSON file, and imports
+  it back after a confirmation. Logins and downloaded audio are NOT included.
+  Import replaces the library and reloads it immediately.
+- Dynamic update pill. The redundant Explore button in the top-right is gone.
+  When a newer version is on GitHub, an amber pill fades in showing the version
+  change, for example v1.0.1 -> v1.0.2. It shows download progress and then
+  offers Restart to Update. Settings > About also has Check for Updates.
+  Nothing downloads until you ask.
+
+MORE DETAILS
+- Sleep timer. A new moon button sits next to the volume control and shows the
+  remaining time (01:00) or song count (Tracks: 3 left) right in the player bar.
+  Open it to stop playback after a set time or a number of songs, or when the
+  current queue ends. The panel has Time/Tracks/End of queue tabs, presets from
+  5 minutes to 1 hour, a large minutes dial, a live "Stops at" clock time, and
+  big Finish current song and Fade out switches. One compact row picks Pause,
+  Sleep or Shut down. The timer now waits for the current song, fades the
+  volume, then pauses, so a countdown can no longer leave music playing.
+- Sleep and shutdown need a short press-and-hold on Start, then show a
+  full-screen 10-second countdown that you can cancel with the button or Esc.
+  When the countdown reaches zero, Windows shuts down or sleeps, so save your
+  work first.
+- Sleep timer fixes: the fade now uses the same master output gain as the volume
+  slider, so it lowers the real speaker level rather than only the on-screen
+  bar. The timer also pauses half a second before the song ends and blocks every
+  automatic Next while it stops, so "Finish current song" can no longer advance
+  to the next track. Cancelling during the fade, pausing, or changing track
+  restores your volume immediately. Starting a new timer replaces the old one
+  cleanly, closing the app during the countdown cancels it, and the minimum is
+  now 1 minute or 1 track.
+- Settings > Data & Backup can export your library to a JSON file and import it
+  again. A backup contains playlists, likes, history, saved albums and artists,
+  and settings, so you can move to another PC or undo a mistake. Logins and
+  downloaded audio files are NOT included. Importing replaces the current
+  library after a confirmation, and the app reloads it immediately.
+- Updates now happen inside the app. When a newer version is on GitHub, a small
+  amber pill appears in the top-right corner showing the version change, for
+  example v1.0.1 → v1.0.2. Click it to read the release notes and choose Update
+  Now; the pill shows download progress and then offers Restart to Update.
+  Nothing downloads until you ask. Settings > About also has a Check for Updates
+  button.
+- Just Beat now has a Windows installer. Run the setup .exe once; later versions
+  can be downloaded from the update pill and install when you quit, or
+  immediately when you click Restart to Update. The portable zip is retired.
 - The app is now called Just Beat. The name, executable, window title, About
-  box, portable folder and every screen use the new brand, the app icon is a
+  box, install folder and every screen use the new brand, the app icon is a
   new mark, and the default accent is warm amber instead of pink.
   Windows uses the dark tile icon on the desktop, Start menu, taskbar and
   Alt-Tab, while the title bar, sidebar and About box use the transparent mark.
@@ -163,13 +216,23 @@ REQUIREMENTS
 
 
 QUICK START
-1. Extract the whole Just Beat-Desktop-Windows folder somewhere permanent
-   (for example C:\Apps).
-2. Run Just Beat.exe.
-3. That's it. There is no installer and no admin rights are needed.
+1. Run Just-Beat-Setup-1.0.2.exe.
+2. Choose an install folder, or keep the default, and finish the installer.
+   It installs for the current user, so no admin rights are needed.
+3. Launch Just Beat from the desktop shortcut or the Start menu.
 
-Keep the folder intact: the app needs resources\yt-dlp.exe to resolve audio
-streams and save downloads.
+Keep the installed folder intact: the app needs resources\yt-dlp.exe to resolve
+audio streams and save downloads. The installer also includes the full GPL-3.0
+license text.
+
+Just Beat checks GitHub Releases after launch. When a new version is available,
+an amber pill appears in the top-right corner showing the version change. Click
+it to read the release notes and update now, or choose Later. The download runs
+in the background and the pill turns into Restart to Update when it is ready;
+you can also let it install when you quit. Settings > About has Check for
+Updates for a manual check. If you used the 1.0.0 portable build, install the
+.exe once and then delete the old extracted folder. Your library, settings and
+downloads are kept in %APPDATA%\Just Beat and Music\Just Beat.
 
 
 FEATURES
@@ -183,6 +246,8 @@ FEATURES
   under each card, and the artist top result keeps those icons plus a labelled
   Follow pill
 - Search rows show play counts and fill in missing track lengths
+- Settings > Data & Backup exports playlists, likes, history and settings to a
+  JSON file and imports it again; logins and downloaded audio are not included
 - Settings → Browse → Hide music videos (off by default) hides music videos on
   Home, Explore and Search; videos inside playlists are kept
 - Album, artist and playlist pages, plus related tracks and radio
@@ -496,6 +561,33 @@ is loaded from the public Just Beat icon on GitHub, so no app_logo asset is
 needed. Port 3000 must be free while connecting.
 
 
+SLEEP TIMER
+Click the moon button next to the volume control. The player bar shows the
+remaining time (01:00) or, in Tracks mode, the songs left (Tracks: 3 left). The
+panel has three tabs: Time (1 to 480 minutes, with 5m to 1h preset pills), Tracks
+(1 to 100 songs) and End of queue. A large dial sets the amount and the "Stops
+at" line shows the clock time it will stop. Two switches sit below: Finish
+current song (don't cut off mid-track) and Fade out (the last 5 to 20 seconds).
+Pick Pause, Sleep or Shut down in the row marked "Then", then press Start. Sleep
+and shutdown show a warning and need a short press-and-hold on the Start button.
+
+"Finish current song" is on by default and starts the stop near the end of the
+song. The fade uses the same output stage as the volume slider, so it lowers the
+real speaker level, and playback pauses half a second before the song ends, so
+the queue never advances to the next song. In Tracks mode, "Count skipped
+tracks" is on by default; turn it off to
+count only songs you listened to at least 90% of. The active moon is filled in
+the accent color and the time or song count stays visible next to it. Click the
+moon again to see the active timer and stop it. Cancelling the timer, pausing,
+or changing track during the fade restores your original volume right away.
+Starting a second timer replaces the first one instead of stacking them.
+
+Sleep and shutdown show a full-screen 10-second countdown with a Cancel button
+(Esc also cancels). When the countdown reaches zero, Windows shuts down or
+sleeps, so save your work first. Closing the app during the countdown cancels it
+and sends no power command.
+
+
 KEYBOARD SHORTCUTS
 Space ............ Play / pause
 / ................ Focus search
@@ -508,6 +600,21 @@ Ctrl + Right ..... Next track
 Ctrl + Up ........ Volume up
 Ctrl + Down ...... Volume down
 Esc .............. Close menu, dialog or full player
+
+
+BACKUP AND RESTORE
+Settings > Data & Backup > Export Backup writes one JSON file with your local
+playlists, liked songs, history, saved albums and artists, and settings. Keep it
+somewhere safe; the suggested name is JustBeat-Backup-YYYY-MM-DD.json.
+
+Import Backup reads one of those files and replaces the current library after a
+confirmation. The app reloads the restored library immediately. An invalid or
+unrelated JSON file is rejected and leaves the current library untouched.
+
+Backups do not include the YouTube Music or Discord login sessions and do not
+include downloaded audio files. Sign in again and re-download songs on the new
+PC. Account playlists that were saved to this PC are included as saved mirrors;
+account content that was never saved stays live on YouTube Music.
 
 
 WHERE THINGS ARE STORED
@@ -527,6 +634,11 @@ WHERE THINGS ARE STORED
 - The app keeps its own JSON library. Apart from requests to YouTube, its
   artwork/lyrics services, and Discord while you use Rich Presence, nothing is
   sent to a third-party server.
+
+Uninstalling asks whether to delete your Just Beat data. No keeps
+%APPDATA%\Just Beat and %LOCALAPPDATA%\Just Beat for a future reinstall; Yes
+deletes both, including playlists, caches and login sessions. Downloads in
+Music\Just Beat are never removed, and a silent /S uninstall keeps your data.
 
 
 ARTWORK CACHE
@@ -629,6 +741,12 @@ NOTES
   downloads run at a time and the rest wait in the queue; a completed file stays
   even if you cancel the playlist batch. The Downloads page updates in place; if
   a finished file ever looks out of date, press Refresh to re-check it.
+- Updates are optional and never download before you choose Update Now. The
+  update pill shows the running and new version, progress while downloading, and
+  Restart to Update when the file is ready. Later only closes the dialog; the
+  pill stays available. A finished download also installs when you quit the app.
+  View on GitHub opens the release page in your browser. Update checks do
+  nothing in a development build.
 - Windows SmartScreen may warn about the unsigned executable. Choose
   "More info" then "Run anyway".
 - If YouTube changes something and playback stops working, replace

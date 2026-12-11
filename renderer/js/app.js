@@ -90,6 +90,7 @@ import {
 } from './util.js';
 import * as player from './player.js';
 import * as views from './views.js';
+import * as sleepTimer from './sleep-timer.js';
 
 const $ = (selector, root = document) => qs(selector, root);
 
@@ -117,7 +118,7 @@ function toast(message, kind = 'info', options = {}) {
   const root = $('#toastRoot');
   if (!root) return;
   const detail = options.detail || null;
-  const clickable = kind === 'error';
+  const clickable = kind === 'error' && options.clickable !== false;
   const node = document.createElement('div');
   node.className = `toast ${kind}${clickable ? ' clickable' : ''}`;
   node.innerHTML = `${icon(kind === 'error' ? 'info' : kind === 'success' ? 'check' : 'sparkles', 17)}<span class="toast-message">${esc(message)}</span>${
@@ -666,7 +667,29 @@ function renderPlayerBar() {
   document.body.classList.toggle('panel-closed', !p.panelOpen);
   const expand = $('#pbExpand');
   if (expand) expand.disabled = !track;
+  patchSleepUi();
   updateProgress(p.time, p.duration);
+}
+
+function patchSleepUi() {
+  const button = $('#pbSleep');
+  const text = $('#sleep-timer-text');
+  const snapshot = sleepTimer.getSleepSnapshot();
+  if (button) {
+    const iconState = snapshot.active ? 'active' : 'idle';
+    button.classList.toggle('active', Boolean(snapshot.active));
+    button.title = sleepTimer.sleepStatusLabel();
+    if (button.dataset.sleepIcon !== iconState) {
+      button.dataset.sleepIcon = iconState;
+      button.innerHTML = snapshot.active ? iconFill('moon', 18) : icon('moon', 18);
+    }
+  }
+  if (text) {
+    const label = snapshot.active ? sleepTimer.sleepBarLabel() : '';
+    if (text.textContent !== label) text.textContent = label;
+    text.classList.toggle('hidden', !snapshot.active);
+  }
+  if (!snapshot.active) hidePowerCountdown();
 }
 
 function updateProgress(time, duration) {
@@ -2346,9 +2369,10 @@ function closeMenu() {
   menuState = null;
 }
 
-function openModal(html, { wide = false } = {}) {
+function openModal(html, { wide = false, className = '' } = {}) {
   const root = $('#modalRoot');
-  root.innerHTML = `<div class="modal-backdrop"><div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true">${html}</div></div>`;
+  const extra = className ? ` ${esc(className)}` : '';
+  root.innerHTML = `<div class="modal-backdrop"><div class="modal ${wide ? 'wide' : ''}${extra}" role="dialog" aria-modal="true">${html}</div></div>`;
   root.classList.add('open');
   setTimeout(() => root.querySelector('input,textarea,button')?.focus(), 50);
 }
@@ -2368,6 +2392,354 @@ function closeModal(result = null) {
   }
 }
 
+const SLEEP_HOLD_MS = 1400;
+const SLEEP_PRESETS = [5, 10, 15, 30, 45, 60];
+
+function sleepModeTab(value, label, checked) {
+  return `<label class="sleep-tab"><input type="radio" name="sleepMode" value="${value}" ${
+    checked ? 'checked' : ''
+  }><span>${esc(label)}</span></label>`;
+}
+
+function sleepPresetButton(minutes, active) {
+  return `<button type="button" class="sleep-preset${
+    active ? ' active' : ''
+  }" data-sleep-preset="${minutes}">${minutes === 60 ? '1h' : `${minutes}m`}</button>`;
+}
+
+function sleepActionTab(value, label, iconName, checked) {
+  return `<label class="sleep-action"><input type="radio" name="sleepAction" value="${value}" ${
+    checked ? 'checked' : ''
+  }><span>${icon(iconName, 14)}<b>${esc(label)}</b></span></label>`;
+}
+
+function sleepStopsAt(minutes) {
+  const at = new Date(Date.now() + Math.max(1, Number(minutes) || 1) * 60000);
+  let hours = at.getHours();
+  const suffix = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12 || 12;
+  return `STOPS AT ${hours}:${String(at.getMinutes()).padStart(2, '0')} ${suffix}`;
+}
+
+function openSleepTimerModal() {
+  const active = sleepTimer.getSleepSnapshot();
+  const config = sleepTimer.getSleepConfig();
+  const minutes = Number(config.minutes);
+  openModal(
+    `<form id="sleepTimerForm" class="sleep-form" novalidate>
+    <div class="sleep-head">
+      <h2>Sleep timer</h2>
+      <span class="sleep-head-icon">${icon('moon', 20)}</span>
+    </div>
+    ${
+      active.active
+        ? `<div class="sleep-active">${icon('moon', 15)}<span>${esc(
+            sleepTimer.sleepStatusLabel()
+          )}</span><button type="button" class="btn ghost small" data-modal="sleep-stop">Stop</button></div>`
+        : ''
+    }
+    <div class="sleep-tabs" role="radiogroup" aria-label="Sleep timer mode">
+      ${sleepModeTab('time', 'Time', config.mode === 'time')}
+      ${sleepModeTab('tracks', 'Tracks', config.mode === 'tracks')}
+      ${sleepModeTab('queue-end', 'End of queue', config.mode === 'queue-end')}
+    </div>
+    <div class="sleep-panels">
+      <div class="sleep-panel" data-sleep-panel="time">
+        <div class="sleep-presets" role="group" aria-label="Timer length">
+          ${SLEEP_PRESETS.map((preset) => sleepPresetButton(preset, preset === minutes)).join('')}
+        </div>
+        <div class="sleep-clock">
+          <div class="sleep-clock-ring">
+            <input id="sleepMinutes" name="minutes" class="sleep-clock-input" type="number" min="1" max="480" step="1" value="${esc(
+              String(config.minutes)
+            )}" inputmode="numeric" aria-label="Minutes">
+            <span class="sleep-clock-unit">min</span>
+          </div>
+          <div class="sleep-stops" id="sleepStopsAt">${esc(sleepStopsAt(config.minutes))}</div>
+        </div>
+      </div>
+      <div class="sleep-panel hidden" data-sleep-panel="tracks">
+        <div class="sleep-clock">
+          <div class="sleep-clock-ring">
+            <input id="sleepTracks" name="tracks" class="sleep-clock-input" type="number" min="1" max="100" step="1" value="${esc(
+              String(config.tracks)
+            )}" inputmode="numeric" aria-label="Tracks">
+            <span class="sleep-clock-unit">tracks</span>
+          </div>
+          <div class="sleep-stops" id="sleepTracksHint">STOPS AFTER ${config.tracks} TRACK${
+            config.tracks === 1 ? '' : 'S'
+          }</div>
+        </div>
+        <div class="sleep-stepper">
+          <button type="button" class="sleep-step" data-sleep-track-step="-1" aria-label="One track less">−</button>
+          <button type="button" class="sleep-step" data-sleep-track-step="1" aria-label="One track more">+</button>
+        </div>
+        <div class="sleep-count-row" id="sleepCountRow">
+          <span class="sleep-option-text"><strong>Count skipped tracks</strong><em>Off: only songs played to 90% count.</em></span>
+          <label class="switch"><input id="sleepCount" name="countSkipped" type="checkbox" ${
+            config.countSkipped ? 'checked' : ''
+          }><span class="switch-track"></span></label>
+        </div>
+      </div>
+      <div class="sleep-panel hidden" data-sleep-panel="queue-end">
+        <div class="sleep-queue-note">
+          <span class="sleep-queue-icon">${icon('queue', 20)}</span>
+          <div><strong>When the queue runs out</strong><em>Songs added before then extend the timer.</em></div>
+        </div>
+        <div class="sleep-stops">STOPS AT THE END OF THE QUEUE</div>
+      </div>
+    </div>
+    <div class="sleep-toggles">
+      <div class="sleep-toggle-card" id="sleepWaitCard">
+        <span class="sleep-toggle-icon">${icon('music', 17)}</span>
+        <div class="sleep-toggle-text"><strong>Finish current song</strong><em>Don't cut off mid-track</em></div>
+        <label class="switch"><input id="sleepWait" name="waitForTrackEnd" type="checkbox" ${
+          config.waitForTrackEnd ? 'checked' : ''
+        }><span class="switch-track"></span></label>
+      </div>
+      <div class="sleep-toggle-card" id="sleepFadeCard">
+        <span class="sleep-toggle-icon">${icon('volume', 17)}</span>
+        <div class="sleep-toggle-text"><strong>Fade out</strong><em>Last <input id="sleepFadeSeconds" name="fadeOutSeconds" class="sleep-inline-number" type="number" min="5" max="20" step="1" value="${esc(
+          String(config.fadeOutSeconds)
+        )}" inputmode="numeric" ${
+          config.fadeOut ? '' : 'disabled'
+        }> sec</em></div>
+        <label class="switch"><input id="sleepFade" name="fadeOut" type="checkbox" ${
+          config.fadeOut ? 'checked' : ''
+        }><span class="switch-track"></span></label>
+      </div>
+    </div>
+    <div class="sleep-action-row">
+      <span class="sleep-row-label">Then</span>
+      <div class="sleep-action-tabs" role="radiogroup" aria-label="Sleep timer action">
+        ${sleepActionTab('pause', 'Pause', 'pause', config.action === 'pause')}
+        ${sleepActionTab('sleep', 'Sleep', 'moon', config.action === 'sleep')}
+        ${sleepActionTab('shutdown', 'Shut down', 'power', config.action === 'shutdown')}
+      </div>
+    </div>
+    <div class="sleep-warning hidden" id="sleepPowerWarning">${icon('error', 18)}<div><strong>Ensure your work is saved!</strong><span>Sleep and shutdown act on this PC after a 10-second countdown.</span></div></div>
+    <div class="sleep-actions">
+      <button class="btn ghost sleep-cancel" type="button" data-modal="cancel">Cancel</button>
+      <button class="btn primary sleep-start" id="sleepStartBtn" type="button"><span class="sleep-start-label">${
+        config.action === 'pause' ? 'Start' : 'Hold to start'
+      }</span><span class="sleep-hold-fill" aria-hidden="true"></span></button>
+    </div>
+  </form>`,
+    { className: 'sleep-modal' }
+  );
+  bindSleepTimerModal();
+}
+
+function bindSleepTimerModal() {
+  const form = $('#sleepTimerForm');
+  const startButton = $('#sleepStartBtn');
+  if (!form || !startButton) return;
+  const warning = $('#sleepPowerWarning');
+  const waitCard = $('#sleepWaitCard');
+  const fadeToggle = $('#sleepFade');
+  const fadeSeconds = $('#sleepFadeSeconds');
+  const minutesInput = $('#sleepMinutes');
+  const tracksInput = $('#sleepTracks');
+  const trackHint = $('#sleepTracksHint');
+  const stopsAt = $('#sleepStopsAt');
+  const startLabel = startButton.querySelector('.sleep-start-label');
+  const modeValue = () => form.querySelector('[name="sleepMode"]:checked')?.value || 'time';
+  const actionValue = () =>
+    form.querySelector('[name="sleepAction"]:checked')?.value || 'pause';
+  const clampValue = (value, min, max, fallback) => {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(number)));
+  };
+
+  let holdTimer = null;
+
+  const resetHold = () => {
+    clearTimeout(holdTimer);
+    holdTimer = null;
+    startButton.classList.remove('holding');
+    startButton.style.removeProperty('--sleep-hold-ms');
+    if (startLabel) {
+      startLabel.textContent = actionValue() === 'pause' ? 'Start' : 'Hold to start';
+    }
+  };
+
+  const updatePreview = () => {
+    const mode = modeValue();
+    const minutes = clampValue(minutesInput?.value, 1, 480, 30);
+    const tracks = clampValue(tracksInput?.value, 1, 100, 5);
+    form.querySelectorAll('[data-sleep-panel]').forEach((panel) => {
+      panel.classList.toggle('hidden', panel.dataset.sleepPanel !== mode);
+    });
+    form.querySelectorAll('[data-sleep-preset]').forEach((button) => {
+      button.classList.toggle('active', Number(button.dataset.sleepPreset) === minutes);
+    });
+    if (stopsAt) stopsAt.textContent = sleepStopsAt(minutes);
+    if (trackHint) {
+      trackHint.textContent = `STOPS AFTER ${tracks} TRACK${tracks === 1 ? '' : 'S'}`;
+    }
+    if (waitCard) waitCard.classList.toggle('hidden', mode !== 'time');
+    if (fadeSeconds) fadeSeconds.disabled = fadeToggle ? !fadeToggle.checked : false;
+    if (warning) warning.classList.toggle('hidden', actionValue() === 'pause');
+    if (startLabel && !holdTimer) {
+      startLabel.textContent = actionValue() === 'pause' ? 'Start' : 'Hold to start';
+    }
+  };
+
+  const startFromForm = () => {
+    const data = new FormData(form);
+    const minutes = clampValue(minutesInput?.value, 1, 480, 30);
+    const tracks = clampValue(tracksInput?.value, 1, 100, 5);
+    const fadeOutSeconds = clampValue(fadeSeconds?.value, 5, 20, 10);
+    // Write the clamped values back so a typed 0 or an empty field shows the
+    // real minimum that will be used (1 minute / 1 track / 5 seconds).
+    if (minutesInput) minutesInput.value = String(minutes);
+    if (tracksInput) tracksInput.value = String(tracks);
+    if (fadeSeconds) fadeSeconds.value = String(fadeOutSeconds);
+    const result = sleepTimer.startSleepTimer({
+      mode: String(data.get('sleepMode') || 'time'),
+      minutes,
+      tracks,
+      action: String(data.get('sleepAction') || 'pause'),
+      waitForTrackEnd: form.querySelector('#sleepWait')?.checked === true,
+      fadeOut: form.querySelector('#sleepFade')?.checked === true,
+      fadeOutSeconds,
+      countSkipped: form.querySelector('#sleepCount')?.checked === true,
+    });
+    if (!result.ok) {
+      resetHold();
+      toast(result.error, 'error');
+      return false;
+    }
+    closeModal(true);
+    toast(`Sleep timer set: ${sleepTimer.describeSleepTimer()}`, 'success');
+    return true;
+  };
+
+  form.addEventListener('input', updatePreview);
+  form.addEventListener('submit', (event) => event.preventDefault());
+  form.addEventListener('change', (event) => {
+    updatePreview();
+    if (event.target.closest('[name="sleepMode"], [name="sleepAction"]')) resetHold();
+  });
+  form.addEventListener('click', (event) => {
+    const preset = event.target.closest('[data-sleep-preset]');
+    if (preset && minutesInput) {
+      minutesInput.value = preset.dataset.sleepPreset;
+      updatePreview();
+      return;
+    }
+    const step = event.target.closest('[data-sleep-track-step]');
+    if (step && tracksInput) {
+      tracksInput.value = String(
+        clampValue(Number(tracksInput.value) + Number(step.dataset.sleepTrackStep), 1, 100, 5)
+      );
+      updatePreview();
+    }
+  });
+  minutesInput?.addEventListener('change', () => {
+    minutesInput.value = String(clampValue(minutesInput.value, 1, 480, 30));
+    updatePreview();
+  });
+  tracksInput?.addEventListener('change', () => {
+    tracksInput.value = String(clampValue(tracksInput.value, 1, 100, 5));
+    updatePreview();
+  });
+  fadeSeconds?.addEventListener('change', () => {
+    fadeSeconds.value = String(clampValue(fadeSeconds.value, 5, 20, 10));
+    updatePreview();
+  });
+
+  const beginHold = (event) => {
+    if (actionValue() === 'pause') return;
+    if (event?.type === 'pointerdown' && event.button !== 0) return;
+    if (holdTimer) return;
+    event?.preventDefault?.();
+    startButton.classList.add('holding');
+    startButton.style.setProperty('--sleep-hold-ms', `${SLEEP_HOLD_MS}ms`);
+    if (startLabel) startLabel.textContent = 'Keep holding...';
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      startButton.classList.remove('holding');
+      if (!startFromForm()) resetHold();
+    }, SLEEP_HOLD_MS);
+  };
+
+  startButton.addEventListener('pointerdown', beginHold);
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach((type) => {
+    startButton.addEventListener(type, resetHold);
+  });
+  startButton.addEventListener('keydown', (event) => {
+    if (actionValue() === 'pause') return;
+    if (event.key !== ' ' && event.key !== 'Enter') return;
+    event.preventDefault();
+    if (event.repeat) return;
+    beginHold(event);
+  });
+  startButton.addEventListener('keyup', resetHold);
+  startButton.addEventListener('click', (event) => {
+    event.preventDefault();
+    if (actionValue() === 'pause') startFromForm();
+    else if (!holdTimer) resetHold();
+  });
+
+  updatePreview();
+}
+
+let powerHideTimer = null;
+
+const powerKeyHandler = (event) => {
+  if (event.key !== 'Escape') return;
+  if (sleepTimer.cancelSleepTimer()) toast('Sleep timer cancelled', 'info');
+};
+
+function showPowerCountdown({ seconds, action }) {
+  clearTimeout(powerHideTimer);
+  powerHideTimer = null;
+  let root = $('#powerCountdown');
+  if (!root) {
+    root = document.createElement('div');
+    root.id = 'powerCountdown';
+    root.className = 'power-countdown';
+    root.setAttribute('role', 'alertdialog');
+    root.setAttribute('aria-live', 'assertive');
+    root.innerHTML = `<div class="power-countdown-card">
+      <div class="power-countdown-icon" data-power-icon>${icon('moon', 38)}</div>
+      <h2 data-power-title>Going to sleep in</h2>
+      <div class="power-countdown-number" data-power-number>10</div>
+      <p>Press Cancel to stop this and stay awake.</p>
+      <button class="btn ghost" type="button" data-power-cancel>Cancel</button>
+    </div>`;
+    root.addEventListener('click', (event) => {
+      if (!event.target.closest('[data-power-cancel]')) return;
+      if (sleepTimer.cancelSleepTimer()) toast('Sleep timer cancelled', 'info');
+    });
+    document.body.appendChild(root);
+    document.addEventListener('keydown', powerKeyHandler);
+  }
+  const iconHost = root.querySelector('[data-power-icon]');
+  if (iconHost && root.dataset.action !== action) {
+    iconHost.innerHTML = icon(action === 'shutdown' ? 'power' : 'moon', 38);
+  }
+  root.dataset.action = action;
+  const title = root.querySelector('[data-power-title]');
+  if (title) title.textContent = `${action === 'shutdown' ? 'Shutting down' : 'Going to sleep'} in`;
+  const number = root.querySelector('[data-power-number]');
+  if (number) number.textContent = String(seconds);
+  requestAnimationFrame(() => {
+    if (root.isConnected) root.classList.add('show');
+  });
+}
+
+function hidePowerCountdown() {
+  document.removeEventListener('keydown', powerKeyHandler);
+  const root = $('#powerCountdown');
+  if (!root) return;
+  root.classList.remove('show');
+  clearTimeout(powerHideTimer);
+  powerHideTimer = setTimeout(() => root.remove(), 220);
+}
+
 function confirmDialog(title, message, confirmLabel = 'Confirm', danger = false) {
   return new Promise((resolve) => {
     modalResolve = resolve;
@@ -2375,6 +2747,277 @@ function confirmDialog(title, message, confirmLabel = 'Confirm', danger = false)
       <div class="modal-actions"><button class="btn ghost" data-modal="cancel">Cancel</button>
       <button class="btn ${danger ? 'danger' : 'primary'}" data-modal="confirm">${esc(confirmLabel)}</button></div>`);
   });
+}
+
+const UPDATE_RELEASE_URL = 'https://github.com/Nas1-Goreng/JustBeat/releases/tag/';
+
+function setUpdater(patch) {
+  state.updater = { ...state.updater, ...patch };
+  renderUpdateButton();
+  patchUpdateModal();
+}
+
+function renderUpdateButton() {
+  const button = $('#top-update-btn');
+  if (!button) return;
+  const status = state.updater.status;
+  const visible = ['available', 'downloading', 'downloaded'].includes(status);
+  button.classList.toggle('hidden', !visible);
+  if (!visible) return;
+  const label = $('#topUpdateLabel');
+  if (status === 'downloading') {
+    label.textContent = `Downloading... ${Math.round(state.updater.percent || 0)}%`;
+  } else if (status === 'downloaded') {
+    label.textContent = 'Restart to Update';
+  } else {
+    label.textContent = `v${state.updater.currentVersion || state.version} → v${state.updater.version}`;
+  }
+  button.dataset.action = status === 'downloaded' ? 'install-update' : 'show-update';
+  button.classList.toggle('downloading', status === 'downloading');
+  button.title =
+    status === 'downloaded'
+      ? 'Restart Just Beat to install the update'
+      : `Update available: v${state.updater.version}`;
+  const iconHost = button.querySelector('[data-icon]');
+  const iconName = status === 'downloaded' ? 'refresh' : 'download';
+  if (iconHost && iconHost.dataset.icon !== iconName) {
+    iconHost.dataset.icon = iconName;
+    iconHost.innerHTML = icon(iconName, 16);
+  }
+}
+
+function applyUpdateSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return;
+  const allowed = ['idle', 'none', 'available', 'downloading', 'downloaded', 'error'];
+  const next = allowed.includes(snapshot.status) ? snapshot.status : 'idle';
+  const live = ['available', 'downloading', 'downloaded'];
+  if (live.includes(state.updater.status) && !live.includes(next)) return;
+  setUpdater({
+    status: next,
+    currentVersion: String(snapshot.currentVersion || state.version),
+    version: String(snapshot.version || ''),
+    releaseName: String(snapshot.releaseName || ''),
+    releaseNotes: String(snapshot.releaseNotes || ''),
+    percent: Math.max(0, Math.min(100, Number(snapshot.percent) || 0)),
+    error: String(snapshot.error || ''),
+  });
+}
+
+function applyUpdateEvent(event) {
+  if (!event?.type) return;
+  const status = state.updater.status;
+  if (event.type === 'available') {
+    if (status === 'downloading' || status === 'downloaded') return;
+    const info = event.info || {};
+    setUpdater({
+      status: 'available',
+      currentVersion: String(event.currentVersion || state.version),
+      version: String(info.version || ''),
+      releaseName: String(info.releaseName || ''),
+      releaseNotes: String(info.releaseNotes || ''),
+      percent: 0,
+      error: '',
+    });
+    return;
+  }
+  if (event.type === 'none') {
+    if (status === 'downloading' || status === 'downloaded') return;
+    setUpdater({
+      status: 'none',
+      version: '',
+      releaseName: '',
+      releaseNotes: '',
+      percent: 0,
+      error: '',
+    });
+    return;
+  }
+  if (event.type === 'progress') {
+    if (status === 'downloaded') return;
+    setUpdater({
+      status: 'downloading',
+      currentVersion: String(event.currentVersion || state.updater.currentVersion || state.version),
+      percent: Math.max(0, Math.min(100, Math.round(Number(event.percent) || 0))),
+      error: '',
+    });
+    return;
+  }
+  if (event.type === 'downloaded') {
+    const info = event.info || {};
+    setUpdater({
+      status: 'downloaded',
+      currentVersion: String(event.currentVersion || state.updater.currentVersion || state.version),
+      version: String(info.version || state.updater.version || ''),
+      percent: 100,
+      error: '',
+    });
+    return;
+  }
+  if (event.type === 'error') {
+    const message = String(event.message || 'Update failed.');
+    const wasDownloading = event.downloading || status === 'downloading';
+    setUpdater({
+      status: state.updater.version ? 'available' : 'idle',
+      error: message,
+    });
+    if (wasDownloading) toast(`Update failed: ${message}`, 'error', { clickable: false });
+  }
+}
+
+function patchUpdateModal() {
+  const dialog = $('#modalRoot .update-dialog');
+  if (!dialog) return;
+  const status = state.updater.status;
+  const primary = dialog.querySelector('[data-update-primary]');
+  const progress = dialog.querySelector('[data-update-progress]');
+  const percent = dialog.querySelector('[data-update-percent]');
+  const error = dialog.querySelector('[data-update-error]');
+  const text = dialog.querySelector('[data-update-text]');
+  if (text) {
+    text.textContent =
+      status === 'downloaded'
+        ? 'A new version of Just Beat is ready. Restart to finish installing it.'
+        : status === 'downloading'
+          ? 'Downloading the update in the background. You can keep listening.'
+          : 'A new version of Just Beat is ready. Review the notes, then download it in the background.';
+  }
+  progress?.classList.toggle('hidden', status !== 'downloading');
+  if (percent) percent.textContent = `${Math.round(state.updater.percent || 0)}%`;
+  if (error) {
+    error.textContent = state.updater.error || '';
+    error.classList.toggle('hidden', !state.updater.error);
+  }
+  if (!primary) return;
+  primary.disabled = status === 'downloading';
+  if (status === 'downloading') {
+    primary.textContent = 'Downloading...';
+    primary.dataset.modal = 'update-download';
+  } else if (status === 'downloaded') {
+    primary.textContent = 'Restart Now';
+    primary.dataset.modal = 'update-install';
+  } else {
+    primary.textContent = state.updater.error ? 'Try Again' : 'Update Now';
+    primary.dataset.modal = 'update-download';
+  }
+}
+
+function openUpdateModal() {
+  const updater = state.updater;
+  if (!updater.version) return;
+  const current = updater.currentVersion || state.version;
+  const downloading = updater.status === 'downloading';
+  const downloaded = updater.status === 'downloaded';
+  const notes = String(updater.releaseNotes || '').trim();
+  const primaryLabel = downloading
+    ? 'Downloading...'
+    : downloaded
+      ? 'Restart Now'
+      : updater.error
+        ? 'Try Again'
+        : 'Update Now';
+  openModal(
+    `<div class="update-dialog">
+      <h2>Update Available: v${esc(updater.version)}</h2>
+      <p class="modal-text" data-update-text>A new version of Just Beat is ready${
+        downloaded ? '. Restart to finish installing it.' : '. Review the notes, then download it in the background.'
+      }</p>
+      <div class="update-version"><span>v${esc(current)}</span>${icon('chevronRight', 14)}<span>v${esc(
+        updater.version
+      )}</span></div>
+      <div class="update-notes">${esc(notes || 'No release notes were provided for this version.')}</div>
+      <p class="update-progress ${downloading ? '' : 'hidden'}" data-update-progress>Downloading update… <strong data-update-percent>${Math.round(
+        updater.percent || 0
+      )}%</strong></p>
+      <p class="update-error ${updater.error ? '' : 'hidden'}" data-update-error>${esc(updater.error || '')}</p>
+      <div class="modal-actions">
+        <button type="button" class="btn ghost" data-modal="update-github">${icon(
+          'link',
+          15
+        )} View on GitHub</button>
+        <button type="button" class="btn ghost" data-modal="cancel">Later</button>
+        <button type="button" class="btn primary" data-modal="${
+          downloaded ? 'update-install' : 'update-download'
+        }" data-update-primary ${downloading ? 'disabled' : ''}>${primaryLabel}</button>
+      </div>
+    </div>`,
+    { wide: true }
+  );
+}
+
+async function startUpdateDownload() {
+  if (!window.desktop?.startUpdateDownload) return;
+  if (state.updater.status === 'downloading' || state.updater.status === 'downloaded') return;
+  setUpdater({ status: 'downloading', percent: 0, error: '' });
+  try {
+    const result = await window.desktop.startUpdateDownload();
+    if (!result || result.ok === false) {
+      const message = result?.dev
+        ? 'Updates can only be downloaded in the installed app.'
+        : result?.error || 'Could not start the update.';
+      setUpdater({ status: state.updater.version ? 'available' : 'idle', error: message });
+      toast(message, 'error', { clickable: false });
+    }
+  } catch (error) {
+    setUpdater({ status: state.updater.version ? 'available' : 'idle', error: error.message });
+    toast(error.message || 'Could not start the update.', 'error', { clickable: false });
+  }
+}
+
+function installUpdate() {
+  if (!window.desktop?.installUpdate) return;
+  closeModal(null);
+  toast('Restarting to install the update…', 'info');
+  window.desktop
+    .installUpdate()
+    .then((ok) => {
+      if (!ok) toast('The update is not ready to install yet.', 'info');
+    })
+    .catch((error) => toast(error.message || 'Could not restart the app.', 'error', { clickable: false }));
+}
+
+async function loadUpdater() {
+  if (!window.desktop?.updateState) return;
+  try {
+    applyUpdateSnapshot(await window.desktop.updateState());
+  } catch {
+    // Updates stay unavailable.
+  }
+}
+
+async function checkForUpdatesFlow(button) {
+  if (!window.desktop?.checkForUpdates) {
+    toast('Update checks are unavailable.', 'info');
+    return;
+  }
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = 'Checking…';
+  try {
+    const result = await window.desktop.checkForUpdates();
+    if (!result || result.ok === false) {
+      if (result?.dev) toast('Update checks are available in the installed app.', 'info');
+      else toast(result?.error || 'Could not check for updates.', 'error', { clickable: false });
+      return;
+    }
+    if (result.available) {
+      if (!state.updater.version && result.latestVersion) {
+        applyUpdateSnapshot({
+          status: 'available',
+          currentVersion: result.version || state.version,
+          version: result.latestVersion,
+        });
+      }
+      if (state.updater.version) openUpdateModal();
+      else toast(`Update available: v${result.latestVersion || ''}`, 'info');
+      return;
+    }
+    toast(`You are on the latest version (v${result.version || state.version}).`, 'success');
+  } catch (error) {
+    toast(error.message || 'Could not check for updates.', 'error', { clickable: false });
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+  }
 }
 
 const SYNC_OFF_HINT = 'Stays on this PC. This playlist never connects to YouTube.';
@@ -3378,6 +4021,7 @@ function bindPlayerBar() {
   $('#pbShuffle')?.addEventListener('click', () => player.toggleShuffle());
   $('#pbRepeat')?.addEventListener('click', () => player.cycleRepeat());
   $('#pbMute')?.addEventListener('click', () => player.toggleMute());
+  $('#pbSleep')?.addEventListener('click', () => openSleepTimerModal());
   $('#pbLyrics')?.addEventListener('click', () => togglePanelTab('lyrics'));
   $('#pbQueue')?.addEventListener('click', () => openQueuePanel());
   $('#pbExpand')?.addEventListener('click', () => player.toggleFullPlayer(true));
@@ -4023,6 +4667,64 @@ async function handleAction(action, el, event) {
       await deleteDownloadedEntriesFlow(state.downloads, '');
       break;
     }
+    case 'export-data': {
+      const exportData = window.desktop?.exportData;
+      if (!exportData) {
+        toast('Backup export is only available in the desktop app', 'error');
+        break;
+      }
+      try {
+        const result = await exportData();
+        if (result?.canceled) break;
+        if (!result?.success) {
+          toast('Could not save the backup', 'error');
+          break;
+        }
+        toast('Backup saved successfully', 'success');
+      } catch (error) {
+        toast(error.message || 'Could not save the backup', 'error');
+      }
+      break;
+    }
+    case 'import-data': {
+      const importData = window.desktop?.importData;
+      if (!importData) {
+        toast('Backup import is only available in the desktop app', 'error');
+        break;
+      }
+      const ok = await confirmDialog(
+        'Import backup?',
+        'Importing a backup will overwrite your current library and playlists. Are you sure?',
+        'Import',
+        true
+      );
+      if (!ok) break;
+      let result = null;
+      try {
+        result = await importData();
+      } catch {
+        toast('Failed to import. Invalid file format.', 'error');
+        break;
+      }
+      if (result?.canceled) break;
+      if (!result?.success) {
+        toast(
+          result?.error === 'invalid'
+            ? 'Failed to import. Invalid file format.'
+            : 'Could not import the backup',
+          'error'
+        );
+        break;
+      }
+      toast('Backup restored. Reloading...', 'success');
+      try {
+        await loadLibrary();
+        renderAll();
+      } catch (error) {
+        toast(error.message || 'Backup restored, but the library could not reload', 'error');
+      }
+      break;
+    }
     case 'clear-history': {
       const ok = await confirmDialog('Clear listening history?', 'Your recent plays will be removed.', 'Clear', true);
       if (!ok) break;
@@ -4033,6 +4735,15 @@ async function handleAction(action, el, event) {
     }
     case 'open-link':
       if (el.dataset.url) window.desktop?.openExternal(el.dataset.url);
+      break;
+    case 'show-update':
+      openUpdateModal();
+      break;
+    case 'install-update':
+      installUpdate();
+      break;
+    case 'check-for-updates':
+      await checkForUpdatesFlow(el);
       break;
     case 'queue-jump':
       player.jumpToQueueIndex(Number(el.dataset.index));
@@ -4255,6 +4966,17 @@ function bindViewEvents() {
         }
       }
     }
+    if (action === 'update-github') {
+      if (state.updater.version) {
+        window.desktop?.openExternal(`${UPDATE_RELEASE_URL}v${encodeURIComponent(state.updater.version)}`);
+      }
+    }
+    if (action === 'update-download') startUpdateDownload();
+    if (action === 'update-install') installUpdate();
+    if (action === 'sleep-stop') {
+      if (sleepTimer.cancelSleepTimer()) toast('Sleep timer cancelled', 'info');
+      closeModal(true);
+    }
     if (action === 'confirm-playlist-delete') {
       const checkbox = $('#playlistDeleteRemote');
       closeModal({ remote: checkbox ? checkbox.checked : false });
@@ -4272,6 +4994,10 @@ function bindViewEvents() {
   $('#modalRoot')?.addEventListener('submit', async (event) => {
     event.preventDefault();
     const form = event.target;
+    if (form.id === 'sleepTimerForm') {
+      $('#sleepStartBtn')?.click();
+      return;
+    }
     if (form.id === 'newPlaylistForm') {
       const data = new FormData(form);
       const name = String(data.get('name') || '').trim();
@@ -4426,8 +5152,19 @@ function bindEvents() {
       if (!state.discord.busy) patchDiscordSettingsCard();
     });
   }
+  if (window.desktop?.onUpdateEvent) {
+    window.desktop.onUpdateEvent((event) => applyUpdateEvent(event));
+  }
   on('like:changed', ({ id, liked }) => patchLike(id, liked));
   on('discord:preview', () => patchDiscordPreview());
+  on('sleep:changed', () => patchSleepUi());
+  on('sleep:countdown', (info) => showPowerCountdown(info));
+  on('sleep:countdown-end', () => hidePowerCountdown());
+  on('sleep:cancelled', () => hidePowerCountdown());
+  on('sleep:done', ({ message, kind }) => {
+    hidePowerCountdown();
+    if (message) toast(message, kind || 'success');
+  });
   on('account:expired', () => {
     renderSidebar();
     afterAccountChange().catch((error) => console.warn('[account]', error));
@@ -4521,13 +5258,16 @@ async function init() {
   bindMediaKeys();
   bindEvents();
 
-  if (window.desktop?.version) {
+  const getVersion = window.desktop?.getVersion || window.desktop?.version;
+  if (getVersion) {
     try {
-      state.version = await window.desktop.version();
+      state.version = await getVersion();
     } catch {
       // Keep the bundled version.
     }
   }
+
+  await loadUpdater();
 
   try {
     await loadAccount();

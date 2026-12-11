@@ -46,15 +46,15 @@ with `Ctrl+R`. Changes to `main.js`, `server.js` or `lib/` need an app restart.
 
 | Path | Responsibility |
 |---|---|
-| `main.js` | App boot, single-instance lock, window and window-state handling, media keys, IPC, Google login window, Discord manager, session restore |
-| `preload.js` | The `window.desktop` bridge: window controls, folder picker, external links, clipboard, media keys, account and Discord IPC |
+| `main.js` | App boot, single-instance lock, window and window-state handling, media keys, IPC, Google login window, Discord manager, library export/import, session restore |
+| `preload.js` | The `window.desktop` bridge: window controls, folder picker, external links, clipboard, media keys, account, Discord and backup IPC |
 | `server.js` | Express app, every `/api` route, static renderer, stream and image proxies, download routes, account writes, caches |
 | `pack.mjs` | Canonical Windows packaging script (`@electron/packager`) |
 | `lib/account.js` | Encrypted Google session in `account.bin`, cookie export for yt-dlp |
 | `lib/ytmusic.js` | youtubei.js client, mappers, browse, search, account reads and YouTube writes |
 | `lib/ytdlp.js` | Locates `yt-dlp.exe`, resolves streams, runs downloads, classifies playback errors |
 | `lib/downloads.js` | Server-side download queue, retries, progress, batch downloads, bulk remove |
-| `lib/store.js` | `library.json` persistence, defaults, atomic debounced writes, playlist helpers |
+| `lib/store.js` | `library.json` persistence, defaults, atomic debounced writes, `reload()` for imports, playlist helpers |
 | `lib/lyrics.js` | LRCLIB lookup, LRC parsing, YouTube Music fallback |
 | `lib/audiocache.js` | Disposable LRU cache for streamed audio |
 | `lib/imagecache.js`, `lib/imagefetch.js` | Disposable LRU artwork cache and allowlisted upstream fetch |
@@ -65,7 +65,8 @@ with `Ctrl+R`. Changes to `main.js`, `server.js` or `lib/` need an app restart.
 | `renderer/styles.css` | The entire visual system, including the amber accent and responsive layout |
 | `renderer/js/app.js` | UI controller: boot, routes, rendering, delegated actions, modals, menus, settings |
 | `renderer/js/views.js` | HTML templates for pages, cards and track rows |
-| `renderer/js/player.js` | Audio element, queue, playback, EQ graph, lyrics, media session, Discord triggers |
+| `renderer/js/player.js` | Audio element, queue, playback, EQ graph, lyrics, media session, Discord triggers, end-of-track guards |
+| `renderer/js/sleep-timer.js` | Sleep timer: time / track count / queue end, one 250 ms tick for countdown, wait-for-end, fade and power countdown, bar labels, interval/volume cleanup, near-end pause and automatic-Next gate, `app:system-power` (`MOCK_OS_POWER` supported) |
 | `renderer/js/state.js` | Shared state, event bus, settings and library sync, playlist writes, downloads |
 | `renderer/js/util.js` | API client, formatting, escaping, accent extraction |
 | `renderer/js/artwork.js` | Artwork tiers, host-aware URL ladders, proxy helper, fallback and retry |
@@ -83,7 +84,7 @@ main.js
     └── static  →  renderer/
                    └── BrowserWindow (contextIsolation: true, nodeIntegration: false)
                        ├── preload.js → window.desktop
-                       └── renderer/js/app.js + player.js + views.js + state.js
+                       └── renderer/js/app.js + player.js + views.js + state.js + sleep-timer.js
 ```
 
 - The renderer never calls YouTube directly. It uses same-origin `/api` routes,
@@ -98,12 +99,18 @@ main.js
   The renderer receives only the public Discord status.
 - Downloads are owned by `DownloadManager`; the renderer polls `/api/downloads`
   and patches its rows in place.
+- Backups are copied and restored by main-process IPC only
+  (`app:export-data`/`app:import-data`). A backup is a plain `library.json`
+  copy, so it never contains `account.bin`, `discord.bin` or audio files. Import
+  validates `playlists`/`liked`, replaces the file atomically and calls
+  `Store.reload()` so a pending debounced save cannot restore the old library.
 
 ## Data locations
 
 | Data | Default path |
 |---|---|
 | Library, settings, downloads, stats | `%APPDATA%\Just Beat\library.json` |
+| User backup (optional, exported) | `Documents\JustBeat-Backup-YYYY-MM-DD.json` by default; any chosen `.json` path |
 | Google session (encrypted) | `%APPDATA%\Just Beat\account.bin` |
 | Discord session (encrypted) | `%APPDATA%\Just Beat\discord.bin` |
 | Window state | `%APPDATA%\Just Beat\window-state.json` |
@@ -216,43 +223,58 @@ node test/playlist-reorder-probe.js
 node test/download-queue-probe.js
 node test/smart-remove-probe.js
 node test/account-api-probe.js
+node test/sleep-timer-cdp-probe.js   # dev Electron with --remote-debugging-port=9222
+node test/sleep-timer-mock-power-probe.js   # spawns its own mocked dev app
 ```
 
 For UI probes, use the Electron binary from `node_modules` and pass the profile
 flag the script expects. A probe that needs a live account never asks for a
 password; it relies on a saved test session or a temp profile.
 
+Sleep/Shutdown automation: `app:system-power` runs the real Windows command
+unless the app is started with `MOCK_OS_POWER=true` or `--mock-os-power`. In mock
+mode it only logs `[Mock System Power] Would have executed: <command>` and
+returns `{ ok:true, mocked:true }`. `sleep-timer-cdp-probe.js` still cancels the
+power countdown and never reaches the handler; only
+`sleep-timer-mock-power-probe.js` is allowed to let a countdown finish, because
+it checks the mock guard before starting a timer. Never run the mock probe
+against an installed build or remove the mock branch.
+
 ## Packaging
 
-From the repository root:
+The Windows build is an NSIS installer produced by `electron-builder`. From
+`desktop-app/`:
 
 ```powershell
-cmd /c "npx.cmd -y node@22 pack.mjs"
+npm run build:win
 ```
 
-Why Node 22: `@electron/packager` 19 can hang under newer Node versions with an
-unsettled top-level await. `pack.mjs` is the working path; the `npm run pack`
-script is not reliable on this machine.
+This writes `dist/Just-Beat-Setup-<version>.exe`, its `.blockmap`,
+`latest.yml` and `win-unpacked/`. The installer embeds `LICENSE`, uses
+`build/icon.ico` for the installer, header and uninstaller, creates Desktop and
+Start menu shortcuts, and puts `tools/yt-dlp.exe` at `resources/yt-dlp.exe`.
 
-`pack.mjs` builds win32/x64 with ASAR, the app icon, version metadata, and
-`tools/yt-dlp.exe` as an extra resource. It ignores `test/`, `probe*`, `tools/`,
-`dist/` and `pack*.mjs`.
+Publishing needs a GitHub token with write access to `Nas1-Goreng/JustBeat`:
 
-Release checklist:
+```powershell
+$env:GH_TOKEN = 'ghp_xxx'
+npm run release:win
+```
 
-1. Run `pack.mjs`.
-2. Rename `dist/Just Beat-win32-x64` to `dist/Just Beat-Desktop-Windows`.
-3. Copy `LICENSE`, `README.txt` and `CHANGELOG.md` into the folder root.
-4. Copy `docs/discord-assets/` into the folder root as `discord-assets/`.
-6. Zip the folder as `Just-Beat-Desktop-Windows.zip`.
-7. Verify `resources/yt-dlp.exe` exists.
-8. Launch the exe once from a fresh extraction before publishing.
+`electron-builder` uploads the installer, `.blockmap` and `latest.yml` to the
+GitHub release for the current `version`. `latest.yml` tells `electron-updater`
+which version exists and its SHA512; the `.blockmap` enables delta updates.
+`npm start` never checks for updates, and unpackaged builds skip the check
+entirely.
 
-Expected packaged layout: `Just Beat.exe`, `resources/app.asar`,
-`resources/yt-dlp.exe`, the Electron DLLs and `locales/`, `LICENSE`,
-`LICENSES.chromium.html`, `README.txt`, `CHANGELOG.md`, and
-`discord-assets/play.png` + `discord-assets/pause.png` +
-`discord-assets/app_logo.png`.
+Verify a build by installing it into a temp folder, checking the license page
+and the Just Beat icon, confirming `resources/yt-dlp.exe` and
+`resources/app-update.yml` exist, and checking Settings → About shows the
+current version. Uninstalling must remove the shortcuts while keeping
+`%APPDATA%\Just Beat` and downloads.
+
+The legacy portable pipeline (`pack.mjs` and `npm run pack`) is kept only as a
+fallback and is no longer used for releases.
 
 ## Where to change what
 
@@ -261,8 +283,10 @@ Expected packaged layout: `Just Beat.exe`, `resources/app.asar`,
 | Add a page or card | `renderer/js/views.js`, `renderer/js/app.js` route/action, `renderer/styles.css` |
 | Add an API route | `server.js` inside `startServer`, the matching `lib/` module |
 | Change playback or the queue | `renderer/js/player.js` |
+| Change the sleep timer | `renderer/js/sleep-timer.js`, the modal/overlay in `renderer/js/app.js`, `player.js` guards, `app:system-power` in `main.js` |
 | Change downloads or retries | `lib/downloads.js`, `/api/downloads` routes, `renderer/js/views.js` |
 | Change the database or defaults | `lib/store.js` |
+| Change backup or restore | `main.js` IPC, `lib/store.js` (`reload`), the Settings card in `renderer/js/views.js` and `renderer/js/app.js` |
 | Change YouTube browsing or mapping | `lib/ytmusic.js` |
 | Change stream resolution | `lib/ytdlp.js` |
 | Change lyrics | `lib/lyrics.js` |
@@ -280,6 +304,8 @@ Expected packaged layout: `Just Beat.exe`, `resources/app.asar`,
 | Artwork missing | The host is not allowlisted in `lib/imagefetch.js`, the thumbnail URL is invalid, or the image cache is disabled. Check `/api/cache` and `X-Image-Cache`. |
 | Song cache stays empty | `songCacheLimit` is `0`, the response was a partial range, or the track exceeded the per-entry cap. |
 | Account routes return 401 | Signed out or expired. Sign in again; `account.bin` is deleted on expiry. |
+| Import says "Invalid file format" | The file must be a JSON object exported by Just Beat, with `playlists` and `liked` arrays. Re-export from Settings → Data & Backup. |
+| Old library returns after an import | The pending debounced save was not cleared. `app:import-data` must call `Store.reload()`, which clears the timer before re-reading. |
 | Packaging hangs | Use the Node 22 command above, not the system Node. |
 | SmartScreen warning | The build is unsigned. Choose "More info → Run anyway". |
 | `yt-dlp.exe was not found` in the packaged app | `resources/yt-dlp.exe` is missing; rebuild with `pack.mjs`. |

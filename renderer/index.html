@@ -67,7 +67,9 @@
           <div id="suggestions" class="suggestions"></div>
         </div>
         <div class="top-actions">
-          <button class="top-pill" data-action="nav-explore"><span data-icon="sparkles" data-icon-size="16"></span>Explore</button>
+          <button class="top-pill update-pill hidden" id="top-update-btn" data-action="show-update" title="Update available">
+            <span data-icon="download" data-icon-size="16"></span><span id="topUpdateLabel">Update available</span>
+          </button>
           <div class="avatar" title="Local profile">JB</div>
         </div>
       </header>
@@ -121,6 +123,8 @@
     <div class="player-right">
       <button class="icon-btn" id="pbLyrics" title="Lyrics"><span data-icon="mic" data-icon-size="18"></span></button>
       <button class="icon-btn" id="pbQueue" title="Queue"><span data-icon="queue" data-icon-size="18"></span></button>
+      <button class="icon-btn sleep-btn" id="pbSleep" title="Sleep timer"><span data-icon="moon" data-icon-size="18"></span></button>
+      <span id="sleep-timer-text" class="sleep-timer-text hidden"></span>
       <div class="volume-control">
         <button class="icon-btn" id="pbMute" title="Mute"><span data-icon="volume" data-icon-size="18"></span></button>
         <input id="pbVolume" class="range volume" type="range" min="0" max="1" step="0.01" value="0.8" aria-label="Volume">

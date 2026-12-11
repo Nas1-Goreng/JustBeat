@@ -1,7 +1,7 @@
 {
   "name": "justbeat-desktop",
   "productName": "Just Beat",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "Just Beat for Windows - a desktop YouTube Music player.",
   "main": "main.js",
   "author": "Just Beat",
@@ -9,16 +9,87 @@
   "private": true,
   "scripts": {
     "start": "electron .",
-    "pack": "electron-packager . \"Just Beat\" --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=build/icon.ico --extra-resource=tools/yt-dlp.exe --app-version=1.0.0 --ignore=\"^/test$\" --ignore=\"^/probe\" --ignore=\"^/tools$\" --ignore=\"^/dist$\""
+    "build:win": "electron-builder --win --publish never",
+    "release:win": "electron-builder --win --publish always",
+    "pack": "electron-packager . \"Just Beat\" --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=build/icon.ico --extra-resource=tools/yt-dlp.exe --app-version=1.0.2 --ignore=\"^/test$\" --ignore=\"^/probe\" --ignore=\"^/tools$\" --ignore=\"^/dist$\""
   },
   "dependencies": {
     "@xhayper/discord-rpc": "^1.5.1",
+    "electron-updater": "^6.8.11",
     "express": "^5.1.0",
     "ws": "^8.23.1",
     "youtubei.js": "^18.3.0"
   },
   "devDependencies": {
     "@electron/packager": "^19.0.1",
-    "electron": "^45.4.1"
+    "electron": "^45.4.1",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "io.github.nas1goreng.justbeat",
+    "productName": "Just Beat",
+    "artifactName": "Just-Beat-Setup-${version}.${ext}",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "server.js",
+      "lib/**/*",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "tools/yt-dlp.exe",
+        "to": "yt-dlp.exe"
+      }
+    ],
+    "extraFiles": [
+      {
+        "from": "LICENSE",
+        "to": "LICENSE"
+      },
+      {
+        "from": "README.txt",
+        "to": "README.txt"
+      },
+      {
+        "from": "CHANGELOG.md",
+        "to": "CHANGELOG.md"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "license": "LICENSE",
+      "include": "build/uninstaller.nsh",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
+      "runAfterFinish": true
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Nas1-Goreng",
+        "repo": "JustBeat"
+      }
+    ]
   }
 }

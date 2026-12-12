@@ -25,7 +25,7 @@ It streams from YouTube Music, plays through yt-dlp, and keeps your likes,
 playlists, downloads and history on your PC. Available as a standard Windows
 installer or a portable build. No account required, no telemetry.
 
-## What's new in v1.0.3
+## What's new in v1.0.4
 
 ### Security & Core Fixes
 
@@ -71,6 +71,8 @@ installer or a portable build. No account required, no telemetry.
 - Backup imports now strictly validate settings: unknown keys are dropped,
   wrong types and out-of-range values fall back to defaults, and the EQ keeps
   exactly ten bands, so an invalid volume or playback rate cannot crash the app.
+- Fixed the in-app Update Modal showing raw HTML tags instead of formatted
+  text; release notes now render with styled headings, lists and bold text.
 
 ## What's new in v1.0.2
 

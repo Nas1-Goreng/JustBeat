@@ -1,5 +1,5 @@
 Just Beat for Windows
-Version 1.0.3 - Windows installer
+Version 1.0.4 - Windows installer
 
 Just Beat is a desktop music client for Windows 10/11, built from scratch for
 YouTube Music. Browse and search YouTube Music, play albums, artists and
@@ -13,7 +13,7 @@ support the artists and rights holders.
 
 WHAT'S NEW IN THIS BUILD
 
-VERSION 1.0.3 HIGHLIGHTS
+VERSION 1.0.4 HIGHLIGHTS
 - Fixed YouTube download errors by updating the core engine (yt-dlp) and
   improving format compatibility. YouTube changed its backend, and the older
   engine could fail with "Requested format is not available". This build uses
@@ -53,6 +53,9 @@ VERSION 1.0.3 HIGHLIGHTS
   change, for example v1.0.1 -> v1.0.2. It shows download progress and then
   offers Restart to Update. Settings > About also has Check for Updates.
   Nothing downloads until you ask.
+- The in-app Update Modal now formats release notes properly. Headings, lists
+  and bold text from GitHub Releases are shown as readable text instead of raw
+  HTML tags.
 
 MORE DETAILS
 - Sleep timer. A new moon button sits next to the volume control and shows the

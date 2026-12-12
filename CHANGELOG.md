@@ -1,6 +1,6 @@
 # Just Beat — 2026-12-12 change notes
 
-## v1.0.3 — Security & Stability Hotfix
+## v1.0.4 — Security & Stability Hotfix
 
 ### Security & Core Fixes
 
@@ -64,6 +64,9 @@
   values fall back to the shipped defaults, and the EQ always keeps exactly ten
   bands, so a hand-edited or corrupt backup cannot break playback, caches or
   Discord settings.
+- Fixed the in-app Update Modal showing raw HTML tags instead of formatted
+  text. Release notes now render from either Markdown or GitHub's HTML release
+  feed, with styled headings, lists and bold text.
 
 ## v1.0.2 — Sleep Timer, Data & Backup and in-app updates
 

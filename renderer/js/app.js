@@ -2962,7 +2962,7 @@ function openUpdateModal() {
       <div class="update-version"><span>v${esc(current)}</span>${icon('chevronRight', 14)}<span>v${esc(
         updater.version
       )}</span></div>
-      <div class="update-notes">${esc(notes || 'No release notes were provided for this version.')}</div>
+      <div class="update-notes release-notes-content">${views.releaseNotesHtml(notes)}</div>
       <p class="update-progress ${downloading ? '' : 'hidden'}" data-update-progress>Downloading update… <strong data-update-percent>${Math.round(
         updater.percent || 0
       )}%</strong></p>

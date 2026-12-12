@@ -23,6 +23,69 @@ import {
 
 export const EQ_BARS = '<span class="eq-bars"><i></i><i></i><i></i></span>';
 
+// electron-updater's GitHub provider reads release notes from GitHub's Atom
+// feed, where the release body is already rendered to HTML. A generic feed can
+// hand over plain Markdown instead, so handle both shapes. Notes come from our
+// own GitHub releases, so the HTML branch is rendered as-is.
+export function releaseNotesHtml(notes) {
+  const raw = String(notes || '').trim();
+  if (!raw) return '<p class="release-notes-empty">No release notes were provided for this version.</p>';
+  if (/<\/?(?:h[1-6]|ul|ol|li|p|div|br|strong|em|code|pre|a|blockquote)\b[^>]*>/i.test(raw)) {
+    return raw;
+  }
+  return markdownToHtml(raw);
+}
+
+function inlineMarkdown(text) {
+  return text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+}
+
+function markdownToHtml(markdown) {
+  const lines = esc(String(markdown || '')).split(/\r?\n/);
+  const blocks = [];
+  let list = [];
+  let paragraph = [];
+
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    blocks.push(`<p>${paragraph.join('<br>')}</p>`);
+    paragraph = [];
+  };
+  const flushList = () => {
+    if (!list.length) return;
+    blocks.push(`<ul>${list.join('')}</ul>`);
+    list = [];
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+    const heading = trimmed.match(/^(#{1,6})\s+(.+)$/);
+    if (heading) {
+      flushParagraph();
+      flushList();
+      const level = Math.min(6, heading[1].length);
+      blocks.push(`<h${level}>${inlineMarkdown(heading[2])}</h${level}>`);
+      continue;
+    }
+    const item = line.match(/^\s*[-*]\s+(.+)$/);
+    if (item) {
+      flushParagraph();
+      list.push(`<li>${inlineMarkdown(item[1])}</li>`);
+      continue;
+    }
+    flushList();
+    paragraph.push(inlineMarkdown(trimmed));
+  }
+  flushParagraph();
+  flushList();
+  return blocks.join('\n');
+}
+
 // Liked Music, Library and Watch Later are account system lists. They have no
 // save toggle and must never become editable local mirrors.
 const SYSTEM_PLAYLIST_IDS = new Set(['LM', 'SE', 'WL']);

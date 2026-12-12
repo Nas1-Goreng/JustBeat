@@ -19,11 +19,12 @@ const {
 
 const { autoUpdater } = require('electron-updater');
 
-const { Store } = require('./lib/store');
+const { Store, sanitizeSettings } = require('./lib/store');
 const { DownloadManager } = require('./lib/downloads');
 const account = require('./lib/account');
 const discord = require('./lib/discord');
 const music = require('./lib/ytmusic');
+const { resolveAllowedOpenPath } = require('./lib/pathguard');
 const { startServer } = require('./server');
 
 // A terminal that launched the app can close its stdout/stderr pipe. Swallow the
@@ -1101,9 +1102,31 @@ ipcMain.handle('dialog:chooseFolder', async () => {
   return folder;
 });
 
+// shell:openPath is a privileged bridge. Only the download folder and the
+// app's own data folders may be opened, and never an executable. Anything else
+// is a renderer bug or a compromised page, so reject it before Electron hands
+// the path to the OS shell.
+function allowedOpenDirs() {
+  const dirs = [];
+  const downloadDir = store?.data?.settings?.downloadDir;
+  if (typeof downloadDir === 'string' && downloadDir.trim()) dirs.push(downloadDir);
+  for (const name of ['userData', 'logs']) {
+    try {
+      dirs.push(app.getPath(name));
+    } catch {
+      // The logs path needs a ready app on some platforms.
+    }
+  }
+  return dirs;
+}
+
 ipcMain.handle('shell:openPath', async (event, target) => {
-  if (!target) return 'Missing path';
-  return shell.openPath(target);
+  const resolved = resolveAllowedOpenPath(target, allowedOpenDirs());
+  if (!resolved) {
+    console.warn('[shell] Blocked openPath request');
+    return 'Path is not allowed';
+  }
+  return shell.openPath(resolved);
 });
 
 ipcMain.handle('shell:openExternal', async (event, url) => {
@@ -1150,9 +1173,10 @@ ipcMain.handle('app:import-data', async () => {
   });
   if (result.canceled || !result.filePaths[0]) return { canceled: true };
   let raw = '';
+  let data = null;
   try {
     raw = fs.readFileSync(result.filePaths[0], 'utf8');
-    const data = JSON.parse(raw);
+    data = JSON.parse(raw);
     if (
       !data ||
       typeof data !== 'object' ||
@@ -1166,9 +1190,12 @@ ipcMain.handle('app:import-data', async () => {
     return { success: false, error: 'invalid' };
   }
   try {
+    // Normalize settings before they reach library.json. Unknown keys, wrong
+    // types and out-of-range values fall back to shipped defaults.
+    data.settings = sanitizeSettings(data.settings);
     fs.mkdirSync(path.dirname(store.file), { recursive: true });
     const tmp = `${store.file}.tmp`;
-    fs.writeFileSync(tmp, raw, 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
     fs.renameSync(tmp, store.file);
     // Swap the in-memory store before its pending debounced save can write the
     // old library over the restored file.

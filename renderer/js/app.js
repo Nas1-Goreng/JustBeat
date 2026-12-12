@@ -109,6 +109,13 @@ let initialized = false;
 let trackDrag = null;
 let suppressTrackClickUntil = 0;
 const playlistSyncs = new Set();
+let routeLoadToken = 0;
+let searchLoadToken = 0;
+let homeLoadToken = 0;
+let pendingHomeRefresh = false;
+let moodLoadToken = 0;
+let pollingDownloads = false;
+const lastAnnouncedDownloadStatus = new Map();
 
 const isPlayable = (item) =>
   ['song', 'video', 'non_music_track', 'episode'].includes(item?.type) && isTrackId(item?.id);
@@ -1384,19 +1391,33 @@ export function afterAccountChange() {
 }
 
 async function loadHome(force = false) {
-  if (state.homeLoading) return;
+  if (state.homeLoading) {
+    // A forced refresh can arrive while the boot or previous load is still in
+    // flight (for example right after signing in). Dropping it would leave the
+    // old feed on screen, so run it as soon as the current load settles.
+    if (force) pendingHomeRefresh = true;
+    return;
+  }
   if (state.home && !force) return;
+  const token = ++homeLoadToken;
   state.homeLoading = true;
   state.homeError = '';
   renderView();
   try {
-    state.home = await api.get('/api/home');
+    const data = await api.get('/api/home');
+    if (token !== homeLoadToken) return;
+    state.home = data;
   } catch (error) {
+    if (token !== homeLoadToken) return;
     state.homeError = error.message || 'Could not load the home feed';
   }
   state.homeLoading = false;
-  renderView();
+  if (state.route.name === 'home') renderView();
   refreshAccountPlaylists({ force }).catch(() => {});
+  if (pendingHomeRefresh) {
+    pendingHomeRefresh = false;
+    await loadHome(true);
+  }
 }
 
 // Explore is independent of Home: charts and moods are their own browse pages.
@@ -1406,12 +1427,16 @@ let exploreChartsToken = 0;
 async function loadExploreMoods({ force = false } = {}) {
   const explore = state.explore;
   if (explore.moods && !force) return;
+  const token = ++moodLoadToken;
   explore.moodsLoading = true;
   explore.moodsError = '';
   if (state.route.name === 'explore') renderView({ preserveScroll: true });
   try {
-    explore.moods = await api.get('/api/moods');
+    const data = await api.get('/api/moods');
+    if (token !== moodLoadToken) return;
+    explore.moods = data;
   } catch (error) {
+    if (token !== moodLoadToken) return;
     explore.moodsError = error.message || 'Could not load moods';
   }
   explore.moodsLoading = false;
@@ -1484,6 +1509,7 @@ async function loadMood(params, { title = '', force = false } = {}) {
 async function runSearch(query, { push = true, render = true } = {}) {
   const value = String(query || '').trim();
   if (!value) return;
+  const token = ++searchLoadToken;
   addSearchHistory(value);
   state.search.query = value;
   state.search.loading = true;
@@ -1499,12 +1525,15 @@ async function runSearch(query, { push = true, render = true } = {}) {
     $('#view').scrollTop = 0;
   }
   try {
-    state.search.results = await api.get(`/api/search?q=${encodeURIComponent(value)}`);
+    const results = await api.get(`/api/search?q=${encodeURIComponent(value)}`);
+    if (token !== searchLoadToken) return;
+    state.search.results = results;
   } catch (error) {
+    if (token !== searchLoadToken) return;
     state.search.error = error.message || 'Search failed';
   }
   state.search.loading = false;
-  if (render) renderView();
+  if (render && state.route.name === 'search') renderView();
   hideSuggestions();
 }
 
@@ -1546,12 +1575,14 @@ function playArtistPage(mode = 'play') {
 }
 
 async function loadRoute(route) {
+  const token = ++routeLoadToken;
   const view = $('#view');
   if (pendingArtistAction && (route.name !== 'artist' || route.params.id !== pendingArtistAction.id)) {
     pendingArtistAction = null;
   }
   if (route.name === 'home') {
     await loadHome();
+    if (token !== routeLoadToken) return;
     renderView();
     return;
   }
@@ -1566,6 +1597,9 @@ async function loadRoute(route) {
   if (route.name === 'search') {
     const query = String(route.params.q || '').trim();
     if (!query) {
+      // Cancel any search still in flight so its response cannot repopulate
+      // results after the user cleared the box.
+      searchLoadToken += 1;
       state.search.query = '';
       state.search.results = null;
       state.search.loading = false;
@@ -1576,6 +1610,7 @@ async function loadRoute(route) {
     if (state.search.query !== query || (!state.search.results && !state.search.loading)) {
       await runSearch(query, { push: false, render: false });
     }
+    if (token !== routeLoadToken) return;
     renderView();
     return;
   }
@@ -1599,11 +1634,15 @@ async function loadRoute(route) {
     state.pageError = '';
     state.page = null;
     renderView();
+    let data = null;
     try {
-      state.page = await api.get(`/api/${route.name}/${encodeURIComponent(route.params.id)}`);
+      data = await api.get(`/api/${route.name}/${encodeURIComponent(route.params.id)}`);
     } catch (error) {
+      if (token !== routeLoadToken) return;
       state.pageError = error.message || 'Could not load this page';
     }
+    if (token !== routeLoadToken) return;
+    state.page = data;
     state.pageLoading = false;
     renderView();
     if (route.name === 'artist' && pendingArtistAction?.id === route.params.id) {
@@ -1797,7 +1836,6 @@ async function openArtist(name, id = '') {
     // Fall through to a normal search when the lookup cannot run.
   }
   navigate('search', { q: label });
-  runSearch(label).catch(() => {});
 }
 
 function playFromCard(el) {
@@ -3645,7 +3683,6 @@ function handleMenuAction(action) {
       if (track.album?.id) navigate('album', { id: track.album.id });
       else if (track.album?.name) {
         navigate('search', { q: `${track.artist || ''} ${track.album.name}`.trim() });
-        runSearch(`${track.artist || ''} ${track.album.name}`.trim());
       }
     }
     if (action === 'copy') {
@@ -3895,24 +3932,33 @@ function updateDownloadRows(list) {
 }
 
 async function pollDownloads() {
+  if (pollingDownloads) return;
+  pollingDownloads = true;
   try {
     const previous = new Map(state.downloads.map((entry) => [entry.id, entry.status]));
     await refreshDownloads();
     const batches = new Map();
     for (const entry of state.downloads) {
-      const before = previous.get(entry.id);
-      const wasActive = before === 'downloading' || before === 'queued';
       const isActive = entry.status === 'downloading' || entry.status === 'queued';
-      if (entry.batchId && wasActive && !isActive) {
+      if (isActive) {
+        // A re-download must be able to announce its own completion.
+        lastAnnouncedDownloadStatus.delete(entry.id);
+        continue;
+      }
+      const before = previous.get(entry.id) ?? lastAnnouncedDownloadStatus.get(entry.id);
+      const wasActive = before === 'downloading' || before === 'queued';
+      if (!wasActive || lastAnnouncedDownloadStatus.get(entry.id) === entry.status) continue;
+      if (entry.batchId) {
         const batch = batches.get(entry.batchId) || {
           title: entry.batchTitle || entry.playlistTitle || 'Playlist',
         };
         batches.set(entry.batchId, batch);
-      } else if (!entry.batchId && wasActive && entry.status === 'completed') {
+      } else if (entry.status === 'completed') {
         toast(`Downloaded “${entry.title}”`, 'success');
-      } else if (!entry.batchId && wasActive && entry.status === 'error') {
+      } else if (entry.status === 'error') {
         toast(`Download failed: ${entry.title}`, 'error');
       }
+      lastAnnouncedDownloadStatus.set(entry.id, entry.status);
     }
     for (const [batchId, batch] of batches) {
       const stillActive = state.downloads.some(
@@ -3931,8 +3977,18 @@ async function pollDownloads() {
         failed ? 'info' : 'success'
       );
     }
+    // A download that finished before this window ever saw it active must not
+    // be announced by a later tick.
+    for (const entry of state.downloads) {
+      if (lastAnnouncedDownloadStatus.has(entry.id)) continue;
+      if (entry.status === 'completed' || entry.status === 'error') {
+        lastAnnouncedDownloadStatus.set(entry.id, entry.status);
+      }
+    }
   } catch {
     // Keep the last known list.
+  } finally {
+    pollingDownloads = false;
   }
 }
 

@@ -179,6 +179,37 @@ export const state = {
 // fresh library.
 let libraryRevision = 0;
 
+// Rapid toggles (Like -> Unlike, save -> unsave) are sent one at a time so the
+// server sees the same order the user clicked. Only the latest intent may roll
+// back, and it restores the last server-confirmed state instead of the state
+// from the middle of the burst. Without this, two failing requests could leave
+// the UI showing the opposite of the library on disk.
+const itemWriteQueues = new Map();
+
+function queueItemWrite(key, createState, task) {
+  let item = itemWriteQueues.get(key);
+  if (!item) {
+    item = {
+      pending: 0,
+      generation: 0,
+      tail: Promise.resolve(),
+      ...createState(),
+    };
+    itemWriteQueues.set(key, item);
+  }
+  item.pending += 1;
+  item.generation += 1;
+  const generation = item.generation;
+  const run = item.tail.catch(() => {}).then(() => task(item, generation));
+  item.tail = run.catch(() => {});
+  return run.finally(() => {
+    item.pending -= 1;
+    if (item.pending === 0 && itemWriteQueues.get(key) === item) {
+      itemWriteQueues.delete(key);
+    }
+  });
+}
+
 export async function loadLibrary() {
   const data = await api.get('/api/library');
   state.library = {
@@ -323,8 +354,22 @@ export async function signOutDiscord() {
 // Artist artwork is resolved lazily through the normal artist page, then
 // cached by channel id. The small Discord image is optional, so a failure only
 // falls back to the play/pause asset.
+const ARTIST_THUMB_CACHE_LIMIT = 500;
 const artistThumbCache = new Map();
 const artistThumbInflight = new Map();
+
+// Map iteration order is insertion order, so trimming the first key evicts the
+// oldest entry (FIFO). Without a cap a long session with many artists would
+// keep every thumbnail URL in memory.
+function rememberArtistThumb(id, thumb) {
+  if (artistThumbCache.has(id)) artistThumbCache.delete(id);
+  artistThumbCache.set(id, thumb);
+  while (artistThumbCache.size > ARTIST_THUMB_CACHE_LIMIT) {
+    const oldest = artistThumbCache.keys().next().value;
+    if (oldest === undefined) break;
+    artistThumbCache.delete(oldest);
+  }
+}
 
 function discordArtistId(track) {
   const artist = Array.isArray(track?.artists)
@@ -347,13 +392,13 @@ export function ensureDiscordArtistThumb(track) {
     .get(`/api/artist/${encodeURIComponent(id)}`)
     .then((data) => {
       const thumb = String(data?.thumb || '').trim();
-      artistThumbCache.set(id, thumb);
+      rememberArtistThumb(id, thumb);
       return thumb;
     })
     .catch(() => {
       // Cache the miss so a broken artist page cannot be retried on every
       // five-second presence tick.
-      artistThumbCache.set(id, '');
+      rememberArtistThumb(id, '');
       return '';
     })
     .finally(() => {
@@ -1075,40 +1120,61 @@ function rethrowWrite(error) {
   throw next;
 }
 
-export async function toggleLike(track) {
-  if (!isTrackId(track?.id)) return false;
+export function toggleLike(track) {
+  if (!isTrackId(track?.id)) return Promise.resolve(false);
   const beforeIndex = state.library.liked.findIndex((entry) => entry.id === track.id);
   const beforeEntry = beforeIndex >= 0 ? state.library.liked[beforeIndex] : null;
-  const revision = libraryRevision;
+  const baseline = {
+    confirmedLiked: beforeIndex >= 0,
+    confirmedEntry: beforeEntry,
+    confirmedIndex: Math.max(0, beforeIndex),
+    revision: libraryRevision,
+  };
   const liked = !state.likedIds.has(track.id);
+  const likedEntry = liked ? { ...track, likedAt: Date.now() } : null;
   if (liked) {
     state.likedIds.add(track.id);
-    state.library.liked.unshift({ ...track, likedAt: Date.now() });
+    state.library.liked.unshift(likedEntry);
   } else {
     state.likedIds.delete(track.id);
     state.library.liked = state.library.liked.filter((entry) => entry.id !== track.id);
   }
   emit('like:changed', { id: track.id, liked });
-  try {
-    const result = await api.post('/api/like', { track, liked });
-    return result.liked;
-  } catch (error) {
-    if (revision === libraryRevision) {
-      if (liked) {
-        state.likedIds.delete(track.id);
-        state.library.liked = state.library.liked.filter((entry) => entry.id !== track.id);
-      } else if (!state.likedIds.has(track.id)) {
-        // Restore the entry itself so its original likedAt survives, and only
-        // if a concurrent unlike did not already put it back.
-        state.likedIds.add(track.id);
-        const restored = beforeEntry || { ...track, likedAt: Date.now() };
-        const at = Math.min(Math.max(0, beforeIndex), state.library.liked.length);
-        state.library.liked.splice(at, 0, restored);
+  return queueItemWrite(`like:${track.id}`, () => baseline, async (item, generation) => {
+    try {
+      const result = await api.post('/api/like', { track, liked });
+      const serverLiked = Boolean(result?.liked ?? liked);
+      item.confirmedLiked = serverLiked;
+      item.confirmedEntry = serverLiked
+        ? likedEntry || { ...track, likedAt: Date.now() }
+        : null;
+      item.confirmedIndex = 0;
+      return serverLiked;
+    } catch (error) {
+      // Only the last click in a burst restores state, and it restores what the
+      // server last confirmed, not an intermediate optimistic value.
+      if (generation === item.generation && item.revision === libraryRevision) {
+        if (item.confirmedLiked) {
+          state.likedIds.add(track.id);
+          const current = state.library.liked.findIndex((entry) => entry.id === track.id);
+          const restored = item.confirmedEntry || { ...track, likedAt: Date.now() };
+          if (current < 0) {
+            const at = Math.min(item.confirmedIndex || 0, state.library.liked.length);
+            state.library.liked.splice(at, 0, restored);
+          } else if (state.library.liked[current] !== restored) {
+            // A later optimistic click created a fresh entry. Put the
+            // server-confirmed entry back so likedAt and order survive.
+            state.library.liked.splice(current, 1, restored);
+          }
+        } else {
+          state.likedIds.delete(track.id);
+          state.library.liked = state.library.liked.filter((entry) => entry.id !== track.id);
+        }
+        emit('like:changed', { id: track.id, liked: item.confirmedLiked });
       }
-      emit('like:changed', { id: track.id, liked: !liked });
+      rethrowWrite(error);
     }
-    rethrowWrite(error);
-  }
+  });
 }
 
 export function recordHistory(track) {
@@ -1510,24 +1576,29 @@ export async function saveRemotePlaylist(page, saved) {
     throw error;
   }
   const index = state.library.playlists.findIndex((entry) => entry.remotePlaylistId === remotePlaylistId);
-  const revision = libraryRevision;
   const existing = index >= 0 ? state.library.playlists[index] : null;
   const previousOwned = existing ? Boolean(existing.remoteOwned) : false;
   const previousSaved = existing ? Boolean(existing.remoteSaved) : false;
+  const baseline = {
+    confirmedPresent: Boolean(existing),
+    confirmedEntry: existing,
+    confirmedIndex: Math.max(0, index),
+    confirmedOwned: previousOwned,
+    confirmedRemoteSaved: previousSaved,
+    revision: libraryRevision,
+  };
   // An owned page can be mirrored locally without calling YouTube's save
   // endpoint (which rejects playlists the account already owns). Upgrade an
   // older read-only mirror so its edit actions become available.
-  let upgraded = false;
   if (saved && existing && isOwnedPlaylistPage(page) && !existing.remoteOwned) {
     existing.remoteOwned = true;
     existing.remoteSaved = true;
-    upgraded = true;
   }
-  let mirror = existing;
+  let created = null;
   if (saved && !existing) {
     const now = Date.now();
     const tracks = Array.isArray(page.tracks) ? page.tracks.slice() : [];
-    mirror = {
+    created = {
       id: makeLocalPlaylistId(),
       name: page.title || 'Playlist',
       description: page.description || '',
@@ -1544,119 +1615,170 @@ export async function saveRemotePlaylist(page, saved) {
       createdAt: now,
       updatedAt: now,
     };
-    state.library.playlists.unshift(mirror);
+    state.library.playlists.unshift(created);
   } else if (!saved && existing) {
     state.library.playlists.splice(index, 1);
-    mirror = null;
   }
-  const created = saved && !existing ? mirror : null;
+  const mirror = saved ? existing || created : null;
   emit('library:changed');
-  try {
-    const result = await api.post('/api/saved/playlist', {
-      localId: mirror?.id || '',
-      remotePlaylistId,
-      saved: Boolean(saved),
-      playlist: {
-        name: page.title || 'Playlist',
-        description: page.description || '',
-        thumb: page.thumb || '',
-        tracks: Array.isArray(page.tracks) ? page.tracks : [],
-        remoteOwned: isOwnedPlaylistPage(page),
-      },
-    });
-    const savedPlaylist = result?.playlist || null;
-    if (saved && savedPlaylist && mirror) Object.assign(mirror, savedPlaylist);
-    return { saved: Boolean(result?.saved ?? saved), playlist: mirror };
-  } catch (error) {
-    // Undo only this mirror. A different playlist saved or removed while
-    // YouTube was handling the request survives.
-    if (revision === libraryRevision) {
-      if (created) {
-        state.library.playlists = state.library.playlists.filter((entry) => entry.id !== created.id);
-      } else if (existing && !state.library.playlists.some((entry) => entry.id === existing.id)) {
-        const at = Math.min(Math.max(0, index), state.library.playlists.length);
-        state.library.playlists.splice(at, 0, existing);
+  return queueItemWrite(`saved-playlist:${remotePlaylistId}`, () => baseline, async (item, generation) => {
+    try {
+      const result = await api.post('/api/saved/playlist', {
+        localId: mirror?.id || '',
+        remotePlaylistId,
+        saved: Boolean(saved),
+        playlist: {
+          name: page.title || 'Playlist',
+          description: page.description || '',
+          thumb: page.thumb || '',
+          tracks: Array.isArray(page.tracks) ? page.tracks : [],
+          remoteOwned: isOwnedPlaylistPage(page),
+        },
+      });
+      const serverSaved = Boolean(result?.saved ?? saved);
+      const savedPlaylist = result?.playlist || null;
+      if (serverSaved && mirror) Object.assign(mirror, savedPlaylist || {});
+      const currentIndex = state.library.playlists.findIndex(
+        (entry) => entry.remotePlaylistId === remotePlaylistId
+      );
+      const current = currentIndex >= 0 ? state.library.playlists[currentIndex] : null;
+      const confirmed = current || (serverSaved ? mirror : null);
+      item.confirmedPresent = Boolean(serverSaved && confirmed);
+      item.confirmedEntry = confirmed || null;
+      if (currentIndex >= 0) item.confirmedIndex = currentIndex;
+      item.confirmedOwned = Boolean(confirmed?.remoteOwned);
+      item.confirmedRemoteSaved = Boolean(confirmed?.remoteSaved);
+      return { saved: serverSaved, playlist: serverSaved ? confirmed : null };
+    } catch (error) {
+      // Undo only the latest save/unsave, restoring the last confirmed mirror.
+      if (generation === item.generation && item.revision === libraryRevision) {
+        const currentIndex = state.library.playlists.findIndex(
+          (entry) => entry.remotePlaylistId === remotePlaylistId
+        );
+        if (item.confirmedPresent) {
+          const restored = item.confirmedEntry;
+          if (restored) {
+            restored.remoteOwned = item.confirmedOwned;
+            restored.remoteSaved = item.confirmedRemoteSaved;
+            if (currentIndex < 0) {
+              const at = Math.min(item.confirmedIndex || 0, state.library.playlists.length);
+              state.library.playlists.splice(at, 0, restored);
+            } else if (state.library.playlists[currentIndex] !== restored) {
+              // A later optimistic save created a fresh mirror. Put the
+              // server-confirmed mirror back so its local id and position do
+              // not drift from library.json.
+              state.library.playlists.splice(currentIndex, 1, restored);
+            }
+          }
+        } else if (currentIndex >= 0) {
+          state.library.playlists.splice(currentIndex, 1);
+        }
+        emit('library:changed');
       }
-      if (upgraded && existing) {
-        existing.remoteOwned = previousOwned;
-        existing.remoteSaved = previousSaved;
-      }
-      emit('library:changed');
+      rethrowWrite(error);
     }
-    rethrowWrite(error);
-  }
+  });
 }
 
-export async function toggleSavedAlbum(card) {
+export function toggleSavedAlbum(card) {
   const beforeIndex = state.library.savedAlbums.findIndex((entry) => entry.id === card.id);
   const beforeEntry = beforeIndex >= 0 ? state.library.savedAlbums[beforeIndex] : null;
   const saved = !state.savedAlbumIds.has(card.id);
-  const revision = libraryRevision;
+  const created = saved ? { ...card, savedAt: Date.now() } : null;
+  const baseline = {
+    confirmedSaved: beforeIndex >= 0,
+    confirmedEntry: beforeEntry,
+    confirmedIndex: Math.max(0, beforeIndex),
+    revision: libraryRevision,
+  };
   if (saved) {
     state.savedAlbumIds.add(card.id);
-    state.library.savedAlbums.unshift({ ...card, savedAt: Date.now() });
+    state.library.savedAlbums.unshift(created);
   } else {
     state.savedAlbumIds.delete(card.id);
     state.library.savedAlbums = state.library.savedAlbums.filter((entry) => entry.id !== card.id);
   }
   emit('library:changed');
-  try {
-    const result = await api.post('/api/saved/album', { album: card, saved });
-    return Boolean(result?.saved ?? saved);
-  } catch (error) {
-    // Undo only this album; a different save that landed meanwhile survives.
-    if (revision === libraryRevision) {
-      if (saved) {
-        state.library.savedAlbums = state.library.savedAlbums.filter((entry) => entry.id !== card.id);
-        state.savedAlbumIds.delete(card.id);
-      } else if (
-        beforeEntry &&
-        !state.library.savedAlbums.some((entry) => entry.id === card.id)
-      ) {
-        const at = Math.min(Math.max(0, beforeIndex), state.library.savedAlbums.length);
-        state.library.savedAlbums.splice(at, 0, beforeEntry);
-        state.savedAlbumIds.add(card.id);
+  return queueItemWrite(`album:${card.id}`, () => baseline, async (item, generation) => {
+    try {
+      const result = await api.post('/api/saved/album', { album: card, saved });
+      item.confirmedSaved = Boolean(result?.saved ?? saved);
+      item.confirmedEntry = item.confirmedSaved ? created || beforeEntry : null;
+      item.confirmedIndex = 0;
+      return item.confirmedSaved;
+    } catch (error) {
+      // Undo only the latest click, back to the last confirmed save state; a
+      // different album saved meanwhile is left alone.
+      if (generation === item.generation && item.revision === libraryRevision) {
+        if (item.confirmedSaved) {
+          state.savedAlbumIds.add(card.id);
+          const current = state.library.savedAlbums.findIndex((entry) => entry.id === card.id);
+          const restored = item.confirmedEntry || { ...card, savedAt: Date.now() };
+          if (current < 0) {
+            const at = Math.min(item.confirmedIndex || 0, state.library.savedAlbums.length);
+            state.library.savedAlbums.splice(at, 0, restored);
+          } else if (state.library.savedAlbums[current] !== restored) {
+            state.library.savedAlbums.splice(current, 1, restored);
+          }
+        } else {
+          state.savedAlbumIds.delete(card.id);
+          state.library.savedAlbums = state.library.savedAlbums.filter((entry) => entry.id !== card.id);
+        }
+        emit('library:changed');
       }
-      emit('library:changed');
+      rethrowWrite(error);
     }
-    rethrowWrite(error);
-  }
+  });
 }
 
-export async function toggleSavedArtist(card) {
+export function toggleSavedArtist(card) {
   const beforeIndex = state.library.savedArtists.findIndex((entry) => entry.id === card.id);
   const beforeEntry = beforeIndex >= 0 ? state.library.savedArtists[beforeIndex] : null;
   const saved = !state.savedArtistIds.has(card.id);
-  const revision = libraryRevision;
+  const created = saved ? { ...card, savedAt: Date.now() } : null;
+  const baseline = {
+    confirmedSaved: beforeIndex >= 0,
+    confirmedEntry: beforeEntry,
+    confirmedIndex: Math.max(0, beforeIndex),
+    revision: libraryRevision,
+  };
   if (saved) {
     state.savedArtistIds.add(card.id);
-    state.library.savedArtists.unshift({ ...card, savedAt: Date.now() });
+    state.library.savedArtists.unshift(created);
   } else {
     state.savedArtistIds.delete(card.id);
     state.library.savedArtists = state.library.savedArtists.filter((entry) => entry.id !== card.id);
   }
   emit('library:changed');
-  try {
-    const result = await api.post('/api/saved/artist', { artist: card, saved });
-    return Boolean(result?.saved ?? saved);
-  } catch (error) {
-    // Undo only this artist; a different follow that landed meanwhile survives.
-    if (revision === libraryRevision) {
-      if (saved) {
-        state.library.savedArtists = state.library.savedArtists.filter((entry) => entry.id !== card.id);
-        state.savedArtistIds.delete(card.id);
-      } else if (
-        beforeEntry &&
-        !state.library.savedArtists.some((entry) => entry.id === card.id)
-      ) {
-        const at = Math.min(Math.max(0, beforeIndex), state.library.savedArtists.length);
-        state.library.savedArtists.splice(at, 0, beforeEntry);
-        state.savedArtistIds.add(card.id);
+  return queueItemWrite(`artist:${card.id}`, () => baseline, async (item, generation) => {
+    try {
+      const result = await api.post('/api/saved/artist', { artist: card, saved });
+      item.confirmedSaved = Boolean(result?.saved ?? saved);
+      item.confirmedEntry = item.confirmedSaved ? created || beforeEntry : null;
+      item.confirmedIndex = 0;
+      return item.confirmedSaved;
+    } catch (error) {
+      // Undo only the latest click, back to the last confirmed follow state.
+      if (generation === item.generation && item.revision === libraryRevision) {
+        if (item.confirmedSaved) {
+          state.savedArtistIds.add(card.id);
+          const current = state.library.savedArtists.findIndex((entry) => entry.id === card.id);
+          const restored = item.confirmedEntry || { ...card, savedAt: Date.now() };
+          if (current < 0) {
+            const at = Math.min(item.confirmedIndex || 0, state.library.savedArtists.length);
+            state.library.savedArtists.splice(at, 0, restored);
+          } else if (state.library.savedArtists[current] !== restored) {
+            state.library.savedArtists.splice(current, 1, restored);
+          }
+        } else {
+          state.savedArtistIds.delete(card.id);
+          state.library.savedArtists = state.library.savedArtists.filter((entry) => entry.id !== card.id);
+        }
+        emit('library:changed');
       }
-      emit('library:changed');
+      rethrowWrite(error);
     }
-    rethrowWrite(error);
-  }
+  });
 }
 
 export async function queuePlaylistDownloads(tracks, options = {}) {

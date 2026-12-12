@@ -25,6 +25,53 @@ It streams from YouTube Music, plays through yt-dlp, and keeps your likes,
 playlists, downloads and history on your PC. Available as a standard Windows
 installer or a portable build. No account required, no telemetry.
 
+## What's new in v1.0.3
+
+### Security & Core Fixes
+
+- **SSRF protection** — the artwork proxy only follows up to three redirects,
+  each one staying on the original YouTube/Google image host, rejects loopback
+  and private addresses, and requires a real image response. A malicious
+  redirect can no longer be used to reach another service.
+- **Discord race condition** — logging out and signing into a different Discord
+  account quickly no longer lets a slow handshake restore the old session or
+  send presence for the previous token.
+- **API hardening** — the local server only answers requests addressed to
+  `127.0.0.1` or `localhost` on its own port, returns a clean 400 for malformed
+  JSON, hides internal error text behind a generic 500, and sends no wildcard
+  CORS header. The folder bridge only opens the download folder or app data
+  folders and refuses executables.
+- **Download engine update** — the bundled yt-dlp engine is updated to
+  2026.12.06 with an m4a → webm → best audio → best fallback chain, restoring
+  downloads and stream resolution after YouTube's backend change produced
+  "Requested format is not available".
+- **Cleaner failures** — `/api/health` reports the real running version, and a
+  failed download start returns a simple message while the raw yt-dlp error
+  stays in the console log.
+
+### Stability & Performance
+
+- **UI race conditions** — a slow response for a page, mood or search you
+  already left can no longer replace the current view or reset its scroll
+  position. The "Go to album" fallback searches once, and a forced Home refresh
+  requested during an in-flight load now runs instead of being dropped.
+- **Optimistic UI fixes** — rapid Like/Unlike, Save or Follow clicks are sent
+  one at a time, and only the last click can roll back to the last
+  server-confirmed state, so the UI and server stay in sync.
+- **Stream timeout** — audio streams now abort after 15 seconds without data
+  instead of hanging playback forever.
+- **Memory leak** — the artist thumbnail cache is capped at 500 entries with
+  FIFO eviction, so a long session cannot grow it without bound.
+- **Download polling** — overlapping polls are prevented, so completion
+  announcements cannot duplicate.
+
+### Polish
+
+- Fixed duplicate "Download Complete" toasts.
+- Backup imports now strictly validate settings: unknown keys are dropped,
+  wrong types and out-of-range values fall back to defaults, and the EQ keeps
+  exactly ten bands, so an invalid volume or playback rate cannot crash the app.
+
 ## What's new in v1.0.2
 
 - **Sleep timer** — stop playback from the moon button beside the volume

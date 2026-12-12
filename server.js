@@ -14,6 +14,7 @@ const account = require('./lib/account');
 const { ImageCache } = require('./lib/imagecache');
 const { AudioCache } = require('./lib/audiocache');
 const { isAllowedImageUrl } = require('./lib/imagefetch');
+const { guardBodyStream } = require('./lib/bodyguard');
 const covers = require('./lib/covers');
 
 const UA =
@@ -93,6 +94,40 @@ function logError(...args) {
   } catch {
     // A closed stdout pipe must not take down the app or block the request.
   }
+}
+
+// The API server runs inside Electron, but the browser preview (and probes)
+// start it under plain Node where require('electron') is not the app module.
+function appVersion() {
+  try {
+    const electron = require('electron');
+    if (electron && typeof electron === 'object' && electron.app?.getVersion) {
+      return electron.app.getVersion();
+    }
+  } catch {
+    // Fall through to package.json.
+  }
+  try {
+    return String(require('./package.json').version || 'unknown');
+  } catch {
+    return 'unknown';
+  }
+}
+
+// Reject DNS-rebinding attempts. The server binds loopback only, but a public
+// page whose hostname resolves to 127.0.0.1 could still read the library from a
+// browser unless the Host header names this exact server. A missing port means
+// the default HTTP port, which this random-port server never uses.
+function isLoopbackHost(header, expectedPort) {
+  const raw = String(header || '').trim().toLowerCase();
+  const match = /^(localhost|127\.0\.0\.1)(?::(\d{1,5}))?$/.exec(raw);
+  if (!match) return false;
+  const requestPort = match[2] ? Number(match[2]) : 80;
+  return expectedPort > 0 && requestPort === expectedPort;
+}
+
+function isJsonParseError(error) {
+  return error?.type === 'entity.parse.failed';
 }
 
 function streamError(message, extra = {}) {
@@ -229,6 +264,11 @@ function canAttachToPrefetch(range) {
 function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = '', audioCacheDir = '', accountPlaylistsCachePath = '' }) {
   const app = express();
   app.disable('x-powered-by');
+  let boundPort = Number(port) || 0;
+  app.use((req, res, next) => {
+    if (isLoopbackHost(req.headers.host, boundPort)) return next();
+    res.status(403).json({ error: 'Forbidden' });
+  });
   app.use(express.json({ limit: '4mb' }));
   // Local renderer assets are revalidated on every load. A one-hour max-age
   // kept stale ES modules in the browser after UI edits (and would survive a
@@ -926,7 +966,6 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
     if (range) res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
     res.setHeader('X-Audio-Cache', 'miss');
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Access-Control-Allow-Origin', '*');
 
     const subStream = new PassThrough();
     const sub = { stream: subStream, remaining: end - start + 1 };
@@ -964,8 +1003,10 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
     return true;
   }
 
+  // Every upstream chunk passes through the idle watchdog so a stalled
+  // googlevideo body fails the prefetch job instead of waiting forever.
   async function pumpPrefetch(job, upstream, hub) {
-    const source = Readable.fromWeb(upstream.body);
+    const source = guardBodyStream(upstream.body);
     job.source = source;
     const tap = new Transform({
       transform(chunk, _encoding, callback) {
@@ -1061,7 +1102,7 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
   }
 
   app.get('/api/health', (req, res) => {
-    res.json({ ok: true, version: '1.0.0', ytdlp: ytdlp.toolPath() });
+    res.json({ ok: true, version: appVersion(), ytdlp: ytdlp.toolPath() });
   });
 
   app.get('/api/account', (req, res) => {
@@ -1528,7 +1569,7 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
         streamFailures.delete(id);
         serveFile(req, res, cached.file, {
           type: cached.type,
-          headers: { 'X-Audio-Cache': 'hit', 'Access-Control-Allow-Origin': '*' },
+          headers: { 'X-Audio-Cache': 'hit' },
           onClose: () => audioCache.unpin(cached.key),
         });
         return;
@@ -1555,7 +1596,7 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
             streamFailures.delete(id);
             serveFile(req, res, late.file, {
               type: late.type,
-              headers: { 'X-Audio-Cache': 'hit', 'Access-Control-Allow-Origin': '*' },
+              headers: { 'X-Audio-Cache': 'hit' },
               onClose: () => audioCache.unpin(late.key),
             });
             return;
@@ -1680,14 +1721,13 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
         const value = upstream.headers.get(header);
         if (value) res.setHeader(header, value);
       }
-      res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Cache-Control', 'no-store');
       if (!upstream.body) {
         audioCache.abort(writer);
         res.end();
         return;
       }
-      const stream = Readable.fromWeb(upstream.body);
+      const stream = guardBodyStream(upstream.body);
       if (writer) {
         stream.pipe(writer.stream);
         writer.stream.on('finish', () => {
@@ -2929,7 +2969,8 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
       if (createdMirror && store.getPlaylist(createdMirror.id) === createdMirror) {
         store.deletePlaylist(createdMirror.id);
       }
-      res.status(500).json({ error: error.message });
+      logError('[download] Could not queue batch:', error?.message || error);
+      res.status(500).json({ error: 'Failed to queue downloads' });
     }
   });
 
@@ -2952,7 +2993,10 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
     try {
       res.json(downloads.start(track));
     } catch (error) {
-      res.status(500).json({ error: error.message });
+      // A yt-dlp spawn error can contain command lines and local paths. Keep
+      // the detail in the main-process console and show a stable message.
+      logError('[download] Could not start:', error?.message || error);
+      res.status(500).json({ error: 'Failed to start download' });
     }
   });
 
@@ -2975,14 +3019,24 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
   );
 
   app.use((error, req, res, next) => {
-    logError('[api]', req.method, req.path, error.message);
     if (res.headersSent) return next(error);
-    res.status(500).json({ error: error.message || 'Something went wrong' });
+    if (isJsonParseError(error)) {
+      return res.status(400).json({ error: 'Invalid JSON payload' });
+    }
+    logError('[api]', req.method, req.path, error?.stack || error?.message || error);
+    // Deliberate HTTP errors from a route keep their message. Anything else is
+    // an unexpected 500: never return internals such as a stack or disk path.
+    const status = Number(error?.status || error?.statusCode);
+    if (Number.isInteger(status) && status >= 400 && status < 500) {
+      return res.status(status).json({ error: error?.message || 'Request failed' });
+    }
+    res.status(500).json({ error: 'Internal Server Error' });
   });
 
   return new Promise((resolve, reject) => {
     const server = app.listen(port, '127.0.0.1', () => {
       const address = server.address();
+      boundPort = address.port;
       resolve({
         server,
         app,

@@ -1,7 +1,7 @@
 {
   "name": "justbeat-desktop",
   "productName": "Just Beat",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Just Beat for Windows - a desktop YouTube Music player.",
   "main": "main.js",
   "author": "Just Beat",
@@ -11,7 +11,7 @@
     "start": "electron .",
     "build:win": "electron-builder --win --publish never",
     "release:win": "electron-builder --win --publish always",
-    "pack": "electron-packager . \"Just Beat\" --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=build/icon.ico --extra-resource=tools/yt-dlp.exe --app-version=1.0.2 --ignore=\"^/test$\" --ignore=\"^/probe\" --ignore=\"^/tools$\" --ignore=\"^/dist$\""
+    "pack": "electron-packager . \"Just Beat\" --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=build/icon.ico --extra-resource=tools/yt-dlp.exe --app-version=1.0.3 --ignore=\"^/test$\" --ignore=\"^/probe\" --ignore=\"^/tools$\" --ignore=\"^/dist$\""
   },
   "dependencies": {
     "@xhayper/discord-rpc": "^1.5.1",

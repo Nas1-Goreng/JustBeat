@@ -1,4 +1,69 @@
-# Just Beat — 2026-12-11 change notes
+# Just Beat — 2026-12-12 change notes
+
+## v1.0.3 — Security & Stability Hotfix
+
+### Security & Core Fixes
+
+- **SSRF protection.** The artwork proxy (`/api/image`) now follows redirects
+  manually: at most three hops, each one must stay on the original allowlisted
+  host, and loopback, private and link-local targets are rejected. The final
+  response must declare a real image type, so a redirect to an HTML page or an
+  internal service can no longer be used as an SSRF pivot.
+- **Discord race condition.** A Gateway or RPC handshake that finishes after
+  Log out (or after a new sign-in) now closes its socket and is discarded
+  instead of publishing a client for the old token. A slow handshake can no
+  longer restore a cleared session or receive activity updates.
+- **API hardening.** The local server accepts only requests whose `Host` header
+  is `127.0.0.1:<port>` or `localhost:<port>` for its bound port, which blocks
+  DNS-rebinding pages. Malformed JSON returns `400 Invalid JSON payload`,
+  unexpected failures return a generic `Internal Server Error` while the detail
+  stays in the main-process log, and no route sends a wildcard CORS header.
+- **Restricted local path access.** `shell:openPath` opens only the configured
+  download folder or the app's own data folders, and refuses executables
+  (`.exe`, `.bat`, `.cmd`, `.ps1`, `.lnk` and similar), so a compromised
+  renderer cannot launch arbitrary programs.
+- **Download engine update.** The bundled yt-dlp engine is updated from
+  2026.10.26 to 2026.12.06, restoring downloads and stream resolution after
+  YouTube's backend change produced "Requested format is not available". Every
+  resolve and download now uses the
+  `bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best` chain, so a track that
+  offers no m4a or webm audio tries any available audio and finally any best
+  format instead of failing.
+- **Health and download errors.** `/api/health` reports the real running version
+  instead of `1.0.0`. A failed download start or batch returns a stable message
+  while the raw yt-dlp error stays in the main-process console.
+
+### Stability & Performance
+
+- **UI race conditions.** Navigating quickly (album A → album B, Home →
+  Settings, an Explore mood, or two searches in a row) now ignores a slower
+  response from the page or query you already left, so the newest page, results
+  and scroll position stay put. The "Go to album" fallback issues one search
+  instead of two, and a forced Home refresh requested while Home is loading runs
+  as soon as that load finishes instead of being dropped.
+- **Optimistic UI fixes.** Likes, saved albums, followed artists and playlist
+  saves send rapid clicks one at a time. Only the last click may roll back, and
+  it restores the last server-confirmed state, so Like → Unlike with failing
+  requests can no longer leave the heart opposite to the library.
+- **Stream timeout.** A playback or prefetch response that stops delivering
+  bytes for 15 seconds is aborted instead of hanging forever; the player skips
+  on with the normal stream error handling.
+- **Memory leak.** The Discord artist-thumbnail cache is FIFO-capped at 500
+  entries, so a long session with many artists no longer keeps every image URL
+  in memory.
+- **Download polling.** Download polling is single-flight, so the 2.5-second
+  timer cannot overlap itself or leave duplicate completion announcements.
+
+### Polish
+
+- Fixed duplicate "Download Complete" toasts: a completion toast fires once when
+  a download moves from queued or downloading to finished, and files that were
+  already complete before the app saw them stay silent.
+- Backup imports now strictly validate settings. Imported settings are rebuilt
+  from the known keys: unknown keys are dropped, wrong types and out-of-range
+  values fall back to the shipped defaults, and the EQ always keeps exactly ten
+  bands, so a hand-edited or corrupt backup cannot break playback, caches or
+  Discord settings.
 
 ## v1.0.2 — Sleep Timer, Data & Backup and in-app updates
 

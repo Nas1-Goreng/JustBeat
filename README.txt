@@ -1,5 +1,5 @@
 Just Beat for Windows
-Version 1.0.2 - Windows installer
+Version 1.0.3 - Windows installer
 
 Just Beat is a desktop music client for Windows 10/11, built from scratch for
 YouTube Music. Browse and search YouTube Music, play albums, artists and
@@ -13,7 +13,31 @@ support the artists and rights holders.
 
 WHAT'S NEW IN THIS BUILD
 
-VERSION 1.0.2 HIGHLIGHTS
+VERSION 1.0.3 HIGHLIGHTS
+- Fixed YouTube download errors by updating the core engine (yt-dlp) and
+  improving format compatibility. YouTube changed its backend, and the older
+  engine could fail with "Requested format is not available". This build uses
+  yt-dlp 2026.12.06 and tries m4a, then webm, then any best audio, and finally
+  any best format before giving up.
+- Security and stability fixes. The artwork proxy now rejects redirects that
+  leave YouTube/Google or point at your own machine. Signing out of Discord no
+  longer risks an old, slow connection coming back to life. Very fast Like or
+  Save clicks keep the heart and library in sync even when a request fails, and
+  a stream that stops sending data no longer hangs playback forever.
+- Faster navigation no longer gets overtaken. If you open album A and then
+  quickly album B, or leave Home while it is still loading, the page you chose
+  last stays on screen instead of being replaced by the slower earlier response.
+  The same applies to rapid searches. Imported backups with invalid settings now
+  fall back to safe defaults, and a finished download shows one completion
+  notice instead of two.
+- The local server is locked down. It only answers requests addressed to
+  127.0.0.1 or localhost on its own port, so a public page cannot reach it by
+  pointing a domain at your machine. Malformed requests get a clean 400 instead
+  of a server error, internal failure text is no longer shown, and the wildcard
+  CORS header is gone. The folder-opening bridge opens only your download folder
+  or the app's data folders and refuses executables. Health reports the real
+  version, a failed download shows a simple message, and a Home refresh
+  requested while Home is already loading now runs instead of being lost.
 - New Sleep Timer. The moon button beside the volume control offers Time,
   Tracks and End of queue modes, an optional Fade out, Finish current song, and
   Pause / Sleep / Shut down actions. The action row and a 5m-1h preset strip sit
@@ -62,6 +86,32 @@ MORE DETAILS
   Now; the pill shows download progress and then offers Restart to Update.
   Nothing downloads until you ask. Settings > About also has a Check for Updates
   button.
+- Artwork loading is safer. Cover images may redirect at most three times, only
+  within YouTube/Google image hosts, and never to localhost or a private
+  network address. A redirect that ends on a web page instead of an image is
+  rejected, so a bad URL cannot be used to probe your network.
+- Discord state is cleaner. If you sign out or reconnect while the connection is
+  still starting, the old attempt is closed and ignored instead of switching
+  Rich Presence back on with the previous account.
+- Fast clicking is safe. Like, saved albums, followed artists and Save playlist
+  send one request at a time. If you click twice quickly and a request fails,
+  the screen returns to the state the server last confirmed instead of the
+  opposite of what is saved.
+- Playback no longer waits forever on a dead connection. If a stream stops
+  sending audio for 15 seconds, the app aborts it and moves on with the usual
+  error handling; background prefetch uses the same guard.
+- Page loads finish in order. A slow request for a page you already navigated
+  away from is ignored, so album B cannot be replaced by album A, Home cannot
+  redraw over Settings, and an older search cannot overwrite a newer one.
+- Backup import is checked. Settings from a backup file are rebuilt from the
+  known options: unknown values are dropped, wrong types or out-of-range numbers
+  use the normal defaults, and the equalizer keeps exactly ten bands. A
+  hand-edited backup cannot put playback speed, volume, caches or Discord
+  options into an invalid state.
+- Download notices are one-time. The app skips a poll while the previous one is
+  still running and only announces a download when it actually finishes after
+  being queued or downloading. A track that was already complete at launch does
+  not pop a toast.
 - Just Beat now has a Windows installer. Run the setup .exe once; later versions
   can be downloaded from the update pill and install when you quit, or
   immediately when you click Restart to Update. The portable zip is retired.

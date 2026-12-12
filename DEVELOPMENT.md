@@ -46,28 +46,30 @@ with `Ctrl+R`. Changes to `main.js`, `server.js` or `lib/` need an app restart.
 
 | Path | Responsibility |
 |---|---|
-| `main.js` | App boot, single-instance lock, window and window-state handling, media keys, IPC, Google login window, Discord manager, library export/import, session restore |
+| `main.js` | App boot, single-instance lock, window and window-state handling, media keys, IPC (including the `shell:openPath` folder allowlist), Google login window, Discord manager, library export/import, session restore |
 | `preload.js` | The `window.desktop` bridge: window controls, folder picker, external links, clipboard, media keys, account, Discord and backup IPC |
-| `server.js` | Express app, every `/api` route, static renderer, stream and image proxies, download routes, account writes, caches |
+| `server.js` | Express app, every `/api` route, static renderer, stream and image proxies, download routes, account writes, caches. Rejects a non-loopback `Host` (DNS-rebinding guard), returns 400 `Invalid JSON payload` for malformed JSON and a generic 500 for unexpected failures |
 | `pack.mjs` | Canonical Windows packaging script (`@electron/packager`) |
 | `lib/account.js` | Encrypted Google session in `account.bin`, cookie export for yt-dlp |
 | `lib/ytmusic.js` | youtubei.js client, mappers, browse, search, account reads and YouTube writes |
 | `lib/ytdlp.js` | Locates `yt-dlp.exe`, resolves streams, runs downloads, classifies playback errors |
 | `lib/downloads.js` | Server-side download queue, retries, progress, batch downloads, bulk remove |
-| `lib/store.js` | `library.json` persistence, defaults, atomic debounced writes, `reload()` for imports, playlist helpers |
+| `lib/store.js` | `library.json` persistence, defaults, atomic debounced writes, `reload()` for imports, `sanitizeSettings()` for imported/loaded settings, playlist helpers |
 | `lib/lyrics.js` | LRCLIB lookup, LRC parsing, YouTube Music fallback |
 | `lib/audiocache.js` | Disposable LRU cache for streamed audio |
-| `lib/imagecache.js`, `lib/imagefetch.js` | Disposable LRU artwork cache and allowlisted upstream fetch |
+| `lib/imagecache.js`, `lib/imagefetch.js` | Disposable LRU artwork cache and allowlisted upstream fetch (manual redirects, max 3, same host, no private targets, image type required) |
+| `lib/bodyguard.js` | 15 s upstream audio-body inactivity watchdog used by playback and prefetch |
+| `lib/pathguard.js` | `resolveAllowedOpenPath()` allowlist for `shell:openPath`: exact app folders only, executable extensions rejected |
 | `lib/covers.js` | Offline covers for completed downloads |
 | `lib/discord.js` | Discord OAuth2 PKCE, encrypted session, RPC activity, Gateway presence |
 | `lib/discord-gateway.js` | User-session Gateway transport and external-asset resolver |
 | `renderer/index.html` | Static app shell: title bar, sidebar, top bar, view, panels, player bar, overlays, `<audio>` |
 | `renderer/styles.css` | The entire visual system, including the amber accent and responsive layout |
-| `renderer/js/app.js` | UI controller: boot, routes, rendering, delegated actions, modals, menus, settings |
+| `renderer/js/app.js` | UI controller: boot, routes, rendering, delegated actions, modals, menus, settings. Route/search/Home/Explore loaders use monotonic request tokens and ignore stale responses; download polling is single-flight and announces one completion per download |
 | `renderer/js/views.js` | HTML templates for pages, cards and track rows |
 | `renderer/js/player.js` | Audio element, queue, playback, EQ graph, lyrics, media session, Discord triggers, end-of-track guards |
 | `renderer/js/sleep-timer.js` | Sleep timer: time / track count / queue end, one 250 ms tick for countdown, wait-for-end, fade and power countdown, bar labels, interval/volume cleanup, near-end pause and automatic-Next gate, `app:system-power` (`MOCK_OS_POWER` supported) |
-| `renderer/js/state.js` | Shared state, event bus, settings and library sync, playlist writes, downloads |
+| `renderer/js/state.js` | Shared state, event bus, settings and library sync, serialized optimistic writes (likes/saves/playlist saves), playlist writes, downloads |
 | `renderer/js/util.js` | API client, formatting, escaping, accent extraction |
 | `renderer/js/artwork.js` | Artwork tiers, host-aware URL ladders, proxy helper, fallback and retry |
 | `renderer/js/icons.js` | Inline Material Symbols Rounded SVG set (Apache-2.0) |
@@ -102,8 +104,11 @@ main.js
 - Backups are copied and restored by main-process IPC only
   (`app:export-data`/`app:import-data`). A backup is a plain `library.json`
   copy, so it never contains `account.bin`, `discord.bin` or audio files. Import
-  validates `playlists`/`liked`, replaces the file atomically and calls
+  validates `playlists`/`liked`, runs `data.settings` through
+  `sanitizeSettings()` (unknown keys dropped, wrong types and out-of-range
+  values fall back to shipped defaults), replaces the file atomically and calls
   `Store.reload()` so a pending debounced save cannot restore the old library.
+  `mergeDefaults()` applies the same sanitizer on every normal load.
 
 ## Data locations
 
@@ -142,6 +147,12 @@ other preference and library change goes through the API and `Store`.
    history is the one exception).
 6. Never edit `dist/` or the release zip; both are generated. Rebuild them with
    `pack.mjs`.
+7. The API only answers requests whose `Host` header is `127.0.0.1:<port>` or
+   `localhost:<port>` for the bound server. Do not remove that middleware: a
+   DNS-rebinding page would otherwise reach `/api/library` from a browser. No
+   route sets `Access-Control-Allow-Origin`.
+8. `shell:openPath` must go through `resolveAllowedOpenPath()` with the download
+   folder, `userData` and `logs`. Exact folders only, never executables.
 
 ## Development workflow
 
@@ -162,7 +173,7 @@ other preference and library change goes through the API and `Store`.
 - **Test yt-dlp directly** if a stream fails:
 
   ```powershell
-  tools\yt-dlp.exe -g -f "bestaudio[ext=m4a]/bestaudio" "https://www.youtube.com/watch?v=<id>"
+  tools\yt-dlp.exe -g -f "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best" "https://www.youtube.com/watch?v=<id>"
   ```
 
 - **Run just the backend and UI in a browser** with a temporary profile:
@@ -188,6 +199,13 @@ other preference and library change goes through the API and `Store`.
   `hydrateArtwork`). Do not hardcode thumbnail URLs or bypass the image proxy.
 - Use incremental DOM patches for likes, playback, downloads and playlist
   changes. Reserve `renderView()` for route changes and structural updates.
+- Async route/search/Home/Explore loaders capture a monotonic token before the
+  request and re-check it after every `await`; a stale response must not write
+  state or render. Route-conditional loaders also check the live route. Keep
+  `pollDownloads()` single-flight and toast a download only on its first
+  active → terminal transition.
+- Settings from a backup or `library.json` go through `sanitizeSettings()`.
+  Never merge a raw imported `settings` object into the store.
 - Account writes are user-initiated and optimistic: patch the UI first, send one
   request, and roll back only the affected item on failure. Do not add background
   batch sync, polling while minimized, or writes on launch.
@@ -223,6 +241,11 @@ node test/playlist-reorder-probe.js
 node test/download-queue-probe.js
 node test/smart-remove-probe.js
 node test/account-api-probe.js
+node test/ui-race-probe.js              # spawns its own mocked dev app
+node test/store-settings-probe.js       # backup settings sanitizer, no app
+node test/server-hardening-probe.js     # Host check, JSON 400, generic 500, health version
+node test/open-path-probe.js            # shell:openPath allowlist, no app
+node test/open-path-ipc-probe.js        # real IPC rejects paths, throwaway profile
 node test/sleep-timer-cdp-probe.js   # dev Electron with --remote-debugging-port=9222
 node test/sleep-timer-mock-power-probe.js   # spawns its own mocked dev app
 ```

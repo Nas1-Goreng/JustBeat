@@ -6,10 +6,10 @@
 # so every command runs from the checkout root.
 name: Build matrix (test only)
 
+# Automatic triggers are temporarily disabled until the macOS and Linux
+# builds are supported. Manual workflow_dispatch still runs all three OS
+# jobs for testing.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:

@@ -9,7 +9,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const exe = process.env.JB_EXE || path.join(__dirname, '..', 'dist', 'Just Beat-Desktop-Windows', 'Just Beat.exe');
+const exe = process.env.JB_EXE || path.join(__dirname, '..', 'dist', 'win-unpacked', 'Just Beat.exe');
 const port = 9342;
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'jb-packaged-account-'));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -129,13 +129,17 @@ async function main() {
   const ui = await cdp.evaluate(`(async () => {
     document.querySelector('.nav-item[data-nav="settings"]').click();
     const deadline = Date.now() + 5000;
-    while (!document.querySelector('.account-card') && Date.now() < deadline) {
+    while (!document.querySelector('.settings-account-banner [data-page="account"]') && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    const card = document.querySelector('.account-card')?.textContent || '';
+    document.querySelector('.settings-account-banner [data-action="settings-open"][data-page="account"]')?.click();
+    while (!document.querySelector('.settings-detail .account-card') && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const card = document.querySelector('.settings-detail .account-card')?.textContent || '';
     const settings = {
       card,
-      signIn: Boolean(document.querySelector('[data-action="account-sign-in"]')),
+      signIn: Boolean(document.querySelector('.settings-detail [data-action="account-sign-in"]')),
     };
     document.querySelector('.nav-item[data-nav="library"]').click();
     await new Promise((resolve) => setTimeout(resolve, 800));

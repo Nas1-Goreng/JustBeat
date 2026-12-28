@@ -8,24 +8,14 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const exe = path.join(
-  'C:',
-  'Users',
-  'USER',
-  'AppData',
-  'Local',
-  'Temp',
-  'opencode',
-  'jb-packaged-prefetch',
-  'Just Beat-Desktop-Windows',
-  'Just Beat.exe'
-);
+const exe = process.env.JB_EXE || path.join(__dirname, '..', 'dist', 'win-unpacked', 'Just Beat.exe');
 const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'jb-packaged-ui-profile-'));
 const port = 9336;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const child = spawn(exe, [`--remote-debugging-port=${port}`, `--user-data-dir=${userData}`], {
   cwd: path.dirname(exe),
+  env: { ...process.env, APPDATA: userData },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 let stderr = '';
@@ -193,8 +183,12 @@ async function main() {
   }
 
   const settings = await evaluate(`(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     document.querySelector('.nav-item[data-nav="settings"]').click();
-    await new Promise((resolve) => setTimeout(resolve, 1200));
+    for (let i = 0; i < 60 && !document.querySelector('.settings-launch-card[data-page="storage"]'); i += 1) await wait(100);
+    document.querySelector('.settings-launch-card[data-page="storage"]')?.click();
+    for (let i = 0; i < 60 && !document.querySelector('#audioCacheUsage'); i += 1) await wait(100);
+    await wait(200);
     return {
       usage: document.querySelector('#audioCacheUsage')?.textContent || '',
       select: document.querySelector('[data-key="songCacheLimit"]')?.value || '',

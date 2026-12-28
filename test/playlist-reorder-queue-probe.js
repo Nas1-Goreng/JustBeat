@@ -115,17 +115,33 @@ function connect(page) {
       pending.set(id, { resolve, reject });
       ws.send(JSON.stringify({ id, method, params }));
     });
-  const evaluate = async (expression) => {
-    const result = await send('Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-      userGesture: true,
-    });
-    if (result.exceptionDetails) {
-      throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+  const evaluate = async (expression, retries = 6) => {
+    for (let attempt = 0; attempt < retries; attempt += 1) {
+      try {
+        const result = await send('Runtime.evaluate', {
+          expression,
+          awaitPromise: true,
+          returnByValue: true,
+          userGesture: true,
+        });
+        if (result.exceptionDetails) {
+          throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+        }
+        return result.result.value;
+      } catch (error) {
+        // Startup is fast enough now that the first evaluate can race the
+        // initial page navigation; retry transient context replacement.
+        if (
+          attempt < retries - 1 &&
+          /Execution context was destroyed|Cannot find context|Inspected target navigated/i.test(error.message)
+        ) {
+          await sleep(500);
+          continue;
+        }
+        throw error;
+      }
     }
-    return result.result.value;
+    return undefined;
   };
   return { ws, ready, send, evaluate };
 }

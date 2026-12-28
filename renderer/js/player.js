@@ -1,5 +1,14 @@
-import { state, emit, on, recordHistory, addListeningSeconds, patchSettings, syncDiscordPresence } from './state.js';
-import { accentFromImage, applyAccent, api, fmtTime, hexToRgb, isTrackId } from './util.js';
+import {
+  state,
+  emit,
+  on,
+  recordHistory,
+  updateHistoryListened,
+  addListeningSeconds,
+  patchSettings,
+  syncDiscordPresence,
+} from './state.js';
+import { accentFromImage, animateAccentTo, applyAccent, api, fmtTime, hexToRgb, isTrackId } from './util.js';
 import { preloadArt } from './artwork.js';
 
 const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
@@ -11,6 +20,8 @@ let compressor = null;
 let filters = [];
 let preamp = null;
 let masterGain = null;
+let analyser = null;
+let frequencyData = null;
 let lastPositionSync = 0;
 let statsTimer = null;
 let volumeTimer = null;
@@ -23,6 +34,47 @@ let lastDiscordPresenceSync = 0;
 // Extra gate for automatic queue advances (ended, stream-error skip). The sleep
 // timer uses it to keep the next song from starting while it is stopping.
 let autoAdvanceGuard = null;
+
+// Per-play listening tracker. Wall-clock seconds only accumulate while audio is
+// actually playing; flushes send the same whole seconds to the legacy stats
+// counter and the history entry's listenedSeconds (one source of truth, no
+// separate ended/duration bonus).
+let playTracking = null;
+const MAX_TRACK_DELTA_SECONDS = 60;
+
+function accumulatePlayTime(now = Date.now()) {
+  if (!playTracking) return;
+  if (audio.paused || audio.ended || !state.player.current) {
+    playTracking.lastAt = now;
+    return;
+  }
+  const delta = Math.min(
+    Math.max(0, (now - playTracking.lastAt) / 1000),
+    MAX_TRACK_DELTA_SECONDS
+  );
+  playTracking.lastAt = now;
+  if (delta > 0) playTracking.pendingSeconds += delta;
+}
+
+function flushPlayTracking({ accumulate = true } = {}) {
+  if (!playTracking) return;
+  const now = Date.now();
+  if (accumulate) accumulatePlayTime(now);
+  else playTracking.lastAt = now;
+  const whole = Math.floor(playTracking.pendingSeconds);
+  if (whole <= 0) return;
+  playTracking.pendingSeconds -= whole;
+  playTracking.sentSeconds += whole;
+  const entryId = playTracking.entry?.entryId || playTracking.entryId;
+  addListeningSeconds(whole);
+  updateHistoryListened(entryId, playTracking.sentSeconds);
+}
+
+function finishPlayTracking() {
+  if (!playTracking) return;
+  flushPlayTracking({ accumulate: true });
+  playTracking = null;
+}
 
 function syncDiscordPlayback(force = false) {
   if (!state.discord.loggedIn) return;
@@ -51,6 +103,12 @@ function ensureGraph() {
   });
   preamp = audioContext.createGain();
   masterGain = audioContext.createGain();
+  // The analyser sits after the master gain, so the full-player background
+  // follows the actual output level and goes quiet when the player is muted.
+  analyser = audioContext.createAnalyser();
+  analyser.fftSize = 512;
+  analyser.smoothingTimeConstant = 0.8;
+  frequencyData = new Uint8Array(analyser.frequencyBinCount);
   sourceNode.connect(compressor);
   let node = compressor;
   for (const filter of filters) {
@@ -59,7 +117,8 @@ function ensureGraph() {
   }
   node.connect(preamp);
   preamp.connect(masterGain);
-  masterGain.connect(audioContext.destination);
+  masterGain.connect(analyser);
+  analyser.connect(audioContext.destination);
   // Before the graph existed the element volume was the real output level.
   // Adopt it once, then pin the element to unity so the volume slider and the
   // sleep timer's fade are applied exactly once by the master gain.
@@ -103,6 +162,16 @@ function applyOutputVolume() {
   audio.muted = state.player.muted;
 }
 
+// A slider drag or fade emits many unsaved volume changes. Any debounced save
+// from an earlier change is stale once a newer programmatic/drag value lands:
+// letting it fire would push its old volume through settings:changed and snap
+// the slider back.
+function cancelPendingVolumeSave() {
+  if (!volumeTimer) return;
+  clearTimeout(volumeTimer);
+  volumeTimer = null;
+}
+
 export function setVolume(value, save = true) {
   const volume = Math.max(0, Math.min(1, Number(value)));
   state.player.volume = volume;
@@ -111,9 +180,11 @@ export function setVolume(value, save = true) {
   }
   applyOutputVolume();
   emit('player:volume', volume);
+  clearTimeout(volumeTimer);
+  volumeTimer = null;
   if (save) {
-    clearTimeout(volumeTimer);
     volumeTimer = setTimeout(() => {
+      volumeTimer = null;
       patchSettings({ volume, muted: state.player.muted }).catch(() => {});
     }, 450);
   }
@@ -122,6 +193,7 @@ export function setVolume(value, save = true) {
 // Fade steps move the slider and the graph together, but never unmute a muted
 // player and never persist the temporary level to settings.
 export function setFadeVolume(value) {
+  cancelPendingVolumeSave();
   const volume = Math.max(0, Math.min(1, Number(value)));
   state.player.volume = volume;
   applyOutputVolume();
@@ -131,6 +203,28 @@ export function setFadeVolume(value) {
 export function getVolume() {
   if (masterGain && audioContext) return state.player.volume;
   return Number.isFinite(audio.volume) ? audio.volume : state.player.volume;
+}
+
+// Normalized output levels for the full-player background. The low band
+// (below ~250 Hz) drives most of the motion; RMS keeps quieter mixes alive.
+export function getAudioLevels() {
+  if (!analyser || !frequencyData || !audioContext || audioContext.state !== 'running' || audio.paused) {
+    return { rms: 0, low: 0 };
+  }
+  analyser.getByteFrequencyData(frequencyData);
+  const hzPerBin = audioContext.sampleRate / analyser.fftSize;
+  const lowBins = Math.max(1, Math.min(frequencyData.length - 1, Math.round(250 / hzPerBin)));
+  let squareSum = 0;
+  let lowSum = 0;
+  for (let index = 0; index < frequencyData.length; index += 1) {
+    const value = frequencyData[index] / 255;
+    squareSum += value * value;
+    if (index > 0 && index <= lowBins) lowSum += value;
+  }
+  return {
+    rms: Math.min(1, Math.sqrt(squareSum / frequencyData.length) * 2.2),
+    low: Math.min(1, (lowSum / lowBins) * 1.35),
+  };
 }
 
 export function toggleMute() {
@@ -201,24 +295,40 @@ function syncPositionState() {
   }
 }
 
-function paintAccent(track) {
-  if (!track) return;
+function paintAccent(track, { animate = true } = {}) {
   if (state.settings.accent !== 'dynamic') {
     applyAccent(state.settings.customAccent || '#f2c46d', hexToRgb(state.settings.customAccent));
     return;
   }
-  const url = track.displayThumb || track.thumb;
-  if (!url) {
-    applyAccent('#f2c46d', '242, 196, 109');
+  const apply = animate ? animateAccentTo : applyAccent;
+  const url = track?.displayThumb || track?.thumb;
+  if (!track || !url) {
+    state.currentAccent = null;
+    apply('#f2c46d', '242, 196, 109');
     return;
+  }
+  const cached = state.currentAccent;
+  if (cached?.hex && cached.trackId === track.id) {
+    apply(cached.hex, cached.rgb);
   }
   accentFromImage(url)
     .then((color) => {
       if (state.player.current?.id !== track.id) return;
-      if (color) applyAccent(color.hex, color.rgb);
-      else applyAccent('#f2c46d', '242, 196, 109');
+      if (state.settings.accent !== 'dynamic') return;
+      if (color) {
+        state.currentAccent = { trackId: track.id, hex: color.hex, rgb: color.rgb };
+        apply(color.hex, color.rgb);
+      } else {
+        state.currentAccent = null;
+        apply('#f2c46d', '242, 196, 109');
+      }
     })
-    .catch(() => applyAccent('#f2c46d', '242, 196, 109'));
+    .catch(() => {
+      if (state.player.current?.id !== track.id) return;
+      if (state.settings.accent !== 'dynamic') return;
+      state.currentAccent = null;
+      apply('#f2c46d', '242, 196, 109');
+    });
 }
 
 async function loadLyrics(track) {
@@ -276,12 +386,14 @@ async function loadRelated(track) {
 function loadTrack(index, { autoplay = true, record = true } = {}) {
   const track = state.player.queue[index];
   if (!isTrackId(track?.id)) return;
+  finishPlayTracking();
   const previousId = state.player.current?.id || '';
   state.player.index = index;
   state.player.detachedCurrent = false;
   state.player.current = track;
   state.player.time = 0;
   state.player.duration = track.duration || 0;
+  state.player.buffered = 0;
   state.player.loading = true;
   state.player.lyrics = null;
   state.player.lyricsFor = '';
@@ -305,7 +417,17 @@ function loadTrack(index, { autoplay = true, record = true } = {}) {
     });
   }
 
-  if (record) recordHistory(track);
+  let historyEntry = null;
+  if (record) historyEntry = recordHistory(track);
+  playTracking = historyEntry
+    ? {
+        entry: historyEntry,
+        entryId: historyEntry.entryId,
+        pendingSeconds: 0,
+        sentSeconds: 0,
+        lastAt: Date.now(),
+      }
+    : null;
   updateMediaSession(track);
   paintAccent(track);
   loadLyrics(track);
@@ -313,7 +435,7 @@ function loadTrack(index, { autoplay = true, record = true } = {}) {
   emit('player:track', track);
   emit('player:update');
   syncDiscordPlayback(true);
-  if (!track.artist || !track.thumb) hydrateTrack(track);
+  if (needsTrackMeta(track)) hydrateTrack(track);
   if (previousId && previousId !== track.id) {
     cancelStaleAudioPrefetches().finally(() => maybePrefetchAudio());
   } else {
@@ -323,19 +445,95 @@ function loadTrack(index, { autoplay = true, record = true } = {}) {
 
 const hydrating = new Set();
 
+// Missing artwork or artist/album text is worth one metadata lookup. A track
+// that already has artist, thumb and album stays untouched; older queue entries
+// (e.g. from history) trigger the same lazy fill.
+function needsTrackMeta(track) {
+  if (!track?.id) return false;
+  const album = track.album;
+  const hasAlbum =
+    album && typeof album === 'object' ? Boolean(album.id || album.name || album.thumb) : Boolean(album);
+  const hasArtist =
+    Boolean(track.artist) || (Array.isArray(track.artists) && track.artists.some((entry) => entry?.name));
+  return !hasArtist || !track.thumb || !hasAlbum;
+}
+
+function trackMetaPatch(track, meta) {
+  const patch = {};
+  const metaArtists = Array.isArray(meta.artists)
+    ? meta.artists.filter((entry) => entry && (entry.name || entry.id))
+    : [];
+  if (!track.title && meta.title) patch.title = meta.title;
+  const existingArtists = Array.isArray(track.artists)
+    ? track.artists.filter((entry) => entry && (entry.name || entry.id))
+    : [];
+  const byName = new Map(
+    metaArtists.filter((entry) => entry.name).map((entry) => [String(entry.name).toLowerCase(), entry])
+  );
+  if (!track.artist && meta.artist) {
+    patch.artist = meta.artist;
+    if (existingArtists.length) {
+      patch.artists = existingArtists.map((entry) => ({
+        ...entry,
+        id: entry.id || byName.get(String(entry.name || '').toLowerCase())?.id || '',
+      }));
+    } else {
+      patch.artists = metaArtists.length ? metaArtists : [{ name: meta.artist, id: '' }];
+    }
+  } else if (metaArtists.length || (!track.artist && existingArtists.length === 0)) {
+    let changed = false;
+    const next = existingArtists.map((entry) => {
+      const match = byName.get(String(entry.name || '').toLowerCase());
+      if (match?.id && !entry.id) {
+        changed = true;
+        return { ...entry, id: match.id };
+      }
+      return entry;
+    });
+    if (changed) patch.artists = next;
+    else if (!existingArtists.length && meta.artist) {
+      patch.artists = metaArtists.length ? metaArtists : [{ name: meta.artist, id: '' }];
+    }
+  }
+  if (!track.thumb && meta.thumb) patch.thumb = meta.thumb;
+  if (!track.album && meta.album) {
+    patch.album = meta.album;
+  } else if (track.album && typeof track.album === 'object' && meta.album && typeof meta.album === 'object') {
+    const albumPatch = {};
+    if (!track.album.id && meta.album.id) albumPatch.id = meta.album.id;
+    if (!track.album.name && meta.album.name) albumPatch.name = meta.album.name;
+    if (!track.album.thumb && meta.album.thumb) albumPatch.thumb = meta.album.thumb;
+    if (Object.keys(albumPatch).length) patch.album = { ...track.album, ...albumPatch };
+  }
+  if ((!track.duration || track.duration <= 0) && Number(meta.duration) > 0) {
+    patch.duration = Number(meta.duration);
+  }
+  if (track.explicit === undefined && typeof meta.explicit === 'boolean') patch.explicit = meta.explicit;
+  return patch;
+}
+
+// A successful lookup that could not fill every field (for example an
+// oEmbed-only result with album:null) should not be retried on every load.
+const metaAttempted = new Set();
+function rememberMetaAttempt(id) {
+  metaAttempted.add(id);
+  while (metaAttempted.size > 1000) {
+    const oldest = metaAttempted.values().next().value;
+    if (oldest === undefined) break;
+    metaAttempted.delete(oldest);
+  }
+}
+
 async function hydrateTrack(track) {
-  if (!track?.id || (track.artist && track.thumb) || hydrating.has(track.id)) return;
+  if (!track?.id || !needsTrackMeta(track) || hydrating.has(track.id) || metaAttempted.has(track.id)) {
+    return;
+  }
   hydrating.add(track.id);
   try {
     const meta = await api.get(`/api/track/${encodeURIComponent(track.id)}`);
     if (!meta) return;
-    const patch = {};
-    if (!track.artist && meta.artist) {
-      patch.artist = meta.artist;
-      patch.artists = meta.artists?.length ? meta.artists : [{ name: meta.artist, id: '' }];
-    }
-    if (!track.thumb && meta.thumb) patch.thumb = meta.thumb;
-    if (!track.album && meta.album) patch.album = meta.album;
+    rememberMetaAttempt(track.id);
+    const patch = trackMetaPatch(track, meta);
     if (!Object.keys(patch).length) return;
     Object.assign(track, patch);
     const queued = state.player.queue.find((entry) => entry.id === track.id);
@@ -368,7 +566,7 @@ function runPrefetchQueue() {
     prefetchActive += 1;
     (async () => {
       try {
-        if (!task.track.artist || !task.track.thumb) await hydrateTrack(task.track);
+        if (needsTrackMeta(task.track)) await hydrateTrack(task.track);
         const url = await preloadArt(task.track, 'player');
         if (!url) prefetchedKeys.delete(task.key);
       } catch {
@@ -643,7 +841,7 @@ export function seek(time) {
   if (Number.isFinite(target)) {
     audio.currentTime = target;
     state.player.time = target;
-    emit('player:time', { time: target, duration: audio.duration || state.player.duration });
+    emitTime();
   }
 }
 
@@ -697,6 +895,7 @@ export function removeFromQueue(index) {
     state.player.index = Math.min(state.player.index, state.player.queue.length - 1);
     if (state.player.index >= 0) loadTrack(state.player.index, { record: false });
     else {
+      finishPlayTracking();
       state.player.current = null;
       audio.pause();
       audio.removeAttribute('src');
@@ -707,6 +906,7 @@ export function removeFromQueue(index) {
 }
 
 export function clearQueue() {
+  finishPlayTracking();
   state.player.queue = [];
   state.player.index = -1;
   state.player.current = null;
@@ -754,10 +954,37 @@ export function setAutoAdvanceGuard(guard) {
   autoAdvanceGuard = typeof guard === 'function' ? guard : null;
 }
 
+// The furthest buffered byte end for the buffered track segment. Some upstream
+// responses expose several disjoint ranges; the overlay only needs the frontier.
+function readBufferedEnd() {
+  const duration = Number.isFinite(audio.duration) ? audio.duration : state.player.duration || 0;
+  let end = 0;
+  const ranges = audio.buffered;
+  if (ranges && ranges.length) {
+    for (let index = 0; index < ranges.length; index += 1) {
+      const value = ranges.end(index);
+      if (Number.isFinite(value)) end = Math.max(end, value);
+    }
+  }
+  if (duration > 0) end = Math.min(end, duration);
+  state.player.buffered = Math.max(0, end);
+  return state.player.buffered;
+}
+
+function emitTime() {
+  readBufferedEnd();
+  emit('player:time', {
+    time: state.player.time,
+    duration: state.player.duration,
+    buffered: state.player.buffered,
+  });
+}
+
 audio.addEventListener('timeupdate', () => {
   state.player.time = audio.currentTime;
   state.player.duration = Number.isFinite(audio.duration) ? audio.duration : state.player.duration;
-  emit('player:time', { time: state.player.time, duration: state.player.duration });
+  accumulatePlayTime();
+  emitTime();
   syncDiscordPlayback();
   maybePrefetchAudio();
   const now = Date.now();
@@ -765,6 +992,23 @@ audio.addEventListener('timeupdate', () => {
     lastPositionSync = now;
     syncPositionState();
   }
+});
+
+audio.addEventListener('progress', () => {
+  if (!state.player.current) return;
+  emitTime();
+});
+
+audio.addEventListener('durationchange', () => {
+  if (!state.player.current) return;
+  state.player.duration = Number.isFinite(audio.duration) ? audio.duration : state.player.duration;
+  emitTime();
+});
+
+audio.addEventListener('emptied', () => {
+  if (state.player.buffered === 0) return;
+  state.player.buffered = 0;
+  emitTime();
 });
 
 audio.addEventListener('seeked', () => {
@@ -776,13 +1020,14 @@ audio.addEventListener('loadedmetadata', () => {
   state.player.duration = Number.isFinite(audio.duration) ? audio.duration : state.player.duration;
   state.player.loading = false;
   emit('player:update');
-  emit('player:time', { time: state.player.time, duration: state.player.duration });
+  emitTime();
   maybePrefetchAudio();
 });
 
 audio.addEventListener('play', () => {
   state.player.playing = true;
   state.player.loading = false;
+  if (playTracking) playTracking.lastAt = Date.now();
   ensureGraph();
   syncPositionState();
   emit('player:update');
@@ -792,6 +1037,7 @@ audio.addEventListener('play', () => {
 
 audio.addEventListener('pause', () => {
   state.player.playing = false;
+  flushPlayTracking();
   emit('player:update');
   syncDiscordPlayback(true);
   syncPositionState();
@@ -812,7 +1058,7 @@ audio.addEventListener('playing', () => {
 });
 
 audio.addEventListener('ended', () => {
-  addListeningSeconds(Math.min(state.player.duration || 0, 120));
+  flushPlayTracking();
   let handled = false;
   for (const guard of [...trackEndGuards]) {
     try {
@@ -908,14 +1154,34 @@ on('settings:changed', (patch) => {
   if ('eq' in patch || 'normalize' in patch) applyEqualizer();
   if ('playbackRate' in patch) setPlaybackRate(state.settings.playbackRate);
   if ('volume' in patch) setVolume(state.settings.volume, false);
-  if ('accent' in patch || 'customAccent' in patch) paintAccent(state.player.current);
+  if ('muted' in patch) {
+    // A failed mute PATCH rolls state.settings back; keep the real output and
+    // the player-bar/Full Player icons on the confirmed value too.
+    const muted = Boolean(state.settings.muted);
+    if (state.player.muted !== muted) {
+      state.player.muted = muted;
+      applyOutputVolume();
+      emit('player:volume', state.player.volume);
+    }
+  }
+  if ('accent' in patch || 'customAccent' in patch) paintAccent(state.player.current, { animate: false });
 });
 
 statsTimer = setInterval(() => {
   if (!audio.paused && !audio.ended && state.player.current) {
-    addListeningSeconds(15);
+    flushPlayTracking({ accumulate: true });
+  } else {
+    accumulatePlayTime();
   }
 }, 15000);
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    flushPlayTracking({ accumulate: true });
+  } else if (playTracking) {
+    playTracking.lastAt = Date.now();
+  }
+});
 
 export function initPlayer() {
   applyOutputVolume();

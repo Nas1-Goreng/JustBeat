@@ -121,16 +121,26 @@ async function main() {
   const cdp = connect(page);
   await cdp.ready;
   await cdp.send('Runtime.enable');
+  await cdp.send('Page.enable');
 
-  const ready = await cdp.evaluate(`(async () => {
-    const { state } = await import('/js/state.js');
-    const deadline = Date.now() + 30000;
-    while (Date.now() < deadline) {
-      if (window.desktop && state.player && document.getElementById('audio')) return true;
-      await new Promise((resolve) => setTimeout(resolve, 200));
+  // The target can appear before the app's document has a base URL, so retry
+  // the module import until the page has finished booting.
+  let ready = false;
+  for (let i = 0; i < 120 && !ready; i += 1) {
+    try {
+      ready = await cdp.evaluate(`(async () => {
+        try {
+          const { state } = await import('/js/state.js');
+          return Boolean(window.desktop && state.player && document.getElementById('audio'));
+        } catch {
+          return false;
+        }
+      })()`);
+    } catch {
+      // The page may still be navigating or loading modules.
     }
-    return false;
-  })()`);
+    if (!ready) await sleep(250);
+  }
   assert(ready, 'app did not become ready');
 
   const setup = await cdp.evaluate(`(async () => {

@@ -223,7 +223,7 @@ async function main() {
   );
   assert(partial.sidebar.progressHeight === '2px', `sidebar bar height is ${partial.sidebar.progressHeight}`);
   assert(
-    partial.sidebar.progressColor === 'rgb(242, 184, 198)',
+    partial.sidebar.progressColor === 'rgb(242, 196, 109)',
     `sidebar bar color is ${partial.sidebar.progressColor}`
   );
   assert(partial.sidebar.doneHidden === true, 'sidebar check appeared before completion');

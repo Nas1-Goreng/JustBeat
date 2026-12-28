@@ -16,12 +16,17 @@ import {
   isLiked,
   toggleLike,
   patchSettings,
+  invalidateSettingsPatches,
+  flushSettingsWrites,
+  resetSettingsWrites,
   createPlaylist,
   updatePlaylist,
   deletePlaylist,
   addToPlaylist,
+  addTracksToPlaylist,
   removeFromPlaylist,
   addToAccountPlaylist,
+  addTracksToAccountPlaylist,
   removeFromAccountPlaylist,
   trackRemovalInfo,
   deleteDownload,
@@ -56,6 +61,9 @@ import {
   syncDiscordPresence,
   discordArtistThumb,
   ensureDiscordArtistThumb,
+  artistThumb,
+  ensureArtistThumb,
+  sanitizeHistoryTrack,
   isPlaylistEditing,
   whenPlaylistIdle,
   syncPlaylist,
@@ -74,6 +82,7 @@ import {
   adoptPlaylistMirror,
 } from './state.js';
 import {
+  accentFromImage,
   api,
   esc,
   fmtTime,
@@ -87,24 +96,57 @@ import {
   skeletonRows,
   skeletonCards,
   isTrackId,
+  lyricTypography,
+  motionMs,
 } from './util.js';
 import * as player from './player.js';
+import { listeningStatsModel, safeArtistAccent, safeTrackAccent } from './stats.js';
 import * as views from './views.js';
 import * as sleepTimer from './sleep-timer.js';
+import * as fullBg from './full-bg.js';
+import * as kawarpPreview from './kawarp-preview.js';
+import { buildArtistCatalog, createArtistCatalogLoader } from './artist-catalog.js';
 
 const $ = (selector, root = document) => qs(selector, root);
 
 let suggestionToken = 0;
 let searchDebounce = null;
 let seekDragging = false;
-let volumeDragging = false;
+let barVolumeDragging = false;
+let fullVolumeOpen = false;
+let fullVolumeDragging = false;
 let lastActiveLyric = -2;
+let noLyricsCenterTimer = null;
+let fullCoverCentered = false;
+let coverCenteredByUser = false;
+const NO_LYRICS_CENTER_DELAY_MS = 5000;
+const LYRIC_FOLLOW_RESUME_MS = 3000;
+const LYRIC_VISIBLE_RATIO = 0.1;
+const LYRIC_VISIBLE_MIN_PX = 3;
+// Pair a genuine wheel/touch/drag/key gesture with the scroll it causes. Keep
+// the window generous: a compositor hitch can delay the scroll event well past
+// a couple of frames, and a missed pause makes follow snap the list back.
+const LYRIC_INPUT_WINDOW_MS = 1000;
+// Programmatic lyric centering is a short ease-out scroll so the active line
+// glides into place instead of jumping. One animation per scroller; a new line
+// retargets from the current offset and manual input cancels it.
+const LYRIC_SCROLL_DURATION_MS = 400;
+const lyricScrollAnimations = new WeakMap();
+const LYRIC_SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End']);
+let lyricFollow = true;
+let lyricResumeTimer = null;
+let lyricFollowPausedBy = null;
+let lyricInputAt = 0;
+let lyricPointerAnchor = null;
 let menuState = null;
 let modalResolve = null;
 let pendingTrackForPlaylist = null;
+let pendingPlaylistTracks = null;
 let pendingArtistAction = null;
 const artistIdsByName = new Map();
-let settingsPatchTimer = null;
+let accentPatchTimer = null;
+let eqPatchTimer = null;
+const rangeSettingTimers = new Map();
 let initialized = false;
 let trackDrag = null;
 let suppressTrackClickUntil = 0;
@@ -113,13 +155,436 @@ let routeLoadToken = 0;
 let searchLoadToken = 0;
 let homeLoadToken = 0;
 let pendingHomeRefresh = false;
+
+function homeDayKey(date = new Date()) {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+function homeDayChanged() {
+  return Boolean(state.home?.quickPicksDay && state.home.quickPicksDay !== homeDayKey());
+}
+
+// Daily Quick picks only rotate when the local calendar day changes (or when
+// Home is explicitly invalidated, e.g. Clear listening history/account switch).
+// Plays and listening flushes during the day must not reload or repaint Home.
+function homePicksNeedRefresh() {
+  return homeDayChanged();
+}
 let moodLoadToken = 0;
 let pollingDownloads = false;
 const lastAnnouncedDownloadStatus = new Map();
+let lastViewRouteKey = '';
 
 const isPlayable = (item) =>
   ['song', 'video', 'non_music_track', 'episode'].includes(item?.type) && isTrackId(item?.id);
 const isCardLink = (item) => ['album', 'artist', 'playlist', 'podcast_show', 'local', 'mix'].includes(item?.type);
+
+// Shipped defaults for the Settings sections added in the full-player background,
+// lyrics typography and sleep-default pass. They mirror lib/store.js and
+// renderer/js/state.js and back the section-only "Reset to defaults" actions.
+const SETTINGS_DEFAULTS = Object.freeze({
+  kawarpReactive: true,
+  kawarpAnimationSpeed: 1,
+  kawarpBlurPasses: 8,
+  kawarpWarpIntensity: 0.65,
+  kawarpAudioReactivity: 0.6,
+  kawarpSaturation: 1.5,
+  lyricsAutoFollow: true,
+  lyricsFontSize: 'medium',
+  lyricsFontSizeCustom: null,
+  lyricsLineSpacing: 'normal',
+  lyricsLineSpacingCustom: null,
+  sleepDefaultFadeSeconds: 10,
+  sleepDefaultAction: 'pause',
+  sleepDefaultWaitTrackEnd: true,
+  sleepDefaultCountSkipped: true,
+  motionSpeed: 1,
+  downloadMaxConcurrent: 2,
+  sidebarWidth: 'normal',
+  showExplicitBadge: true,
+  showTrackNumbers: true,
+});
+const KAWARP_SETTING_KEYS = [
+  'kawarpReactive',
+  'kawarpAnimationSpeed',
+  'kawarpBlurPasses',
+  'kawarpWarpIntensity',
+  'kawarpAudioReactivity',
+  'kawarpSaturation',
+];
+const LYRIC_SETTING_KEYS = [
+  'lyricsAutoFollow',
+  'lyricsFontSize',
+  'lyricsFontSizeCustom',
+  'lyricsLineSpacing',
+  'lyricsLineSpacingCustom',
+];
+const SLEEP_DEFAULT_KEYS = [
+  'sleepDefaultFadeSeconds',
+  'sleepDefaultAction',
+  'sleepDefaultWaitTrackEnd',
+  'sleepDefaultCountSkipped',
+];
+const MOTION_SETTING_KEYS = ['motionSpeed'];
+const DOWNLOAD_CONCURRENCY_KEYS = ['downloadMaxConcurrent'];
+const INTERFACE_SETTING_KEYS = ['sidebarWidth', 'showExplicitBadge', 'showTrackNumbers'];
+const SETTINGS_DETAIL_IDS = new Set(Object.keys(views.SETTINGS_DETAIL_PAGES));
+let listeningStatsRange = '30d';
+let listeningStatsSource = 'all';
+const ARTIST_CATALOG_LOAD_ERROR = 'Could not load the artist catalog.';
+const artistCatalogLoader = createArtistCatalogLoader();
+let artistCatalog = null;
+let artistCatalogLoading = false;
+let artistCatalogError = '';
+let artistCatalogToken = 0;
+let artistFlowId = '';
+let artistReturnState = null;
+let artistPagePending = null;
+let settingsReturnFocusPage = '';
+let lastSettingsPage = '';
+
+function isArtistRouteName(name) {
+  return name === 'artist' || name === 'artist-songs';
+}
+
+function settingsPageId(route = state.route) {
+  if (route?.name !== 'settings') return '';
+  const page = route.params?.page;
+  return SETTINGS_DETAIL_IDS.has(page) ? page : '';
+}
+// These controls patch the DOM in place instead of rebuilding Settings, so a
+// slider drag never resets the live preview or scroll position.
+const IN_PLACE_TOGGLE_KEYS = new Set([
+  'kawarpReactive',
+  'lyricsAutoFollow',
+  'sleepDefaultWaitTrackEnd',
+  'sleepDefaultCountSkipped',
+  'showExplicitBadge',
+  'showTrackNumbers',
+]);
+const IN_PLACE_SELECT_KEYS = new Set(['sleepDefaultAction', 'sidebarWidth']);
+const RANGE_INTEGER_KEYS = new Set([
+  'kawarpBlurPasses',
+  'lyricsFontSizeCustom',
+  'sleepDefaultFadeSeconds',
+  'downloadMaxConcurrent',
+]);
+
+function settingsGroupDefaults(keys) {
+  const patch = {};
+  keys.forEach((key) => {
+    patch[key] = SETTINGS_DEFAULTS[key];
+  });
+  return patch;
+}
+
+// Lyric typography lives in CSS variables on the root so every lyric surface
+// (sidebar, Full Player and the Settings preview) repaints in place without a
+// re-render or a layout transition.
+function applyLyricSettings() {
+  const typography = lyricTypography(state.settings);
+  const root = document.documentElement;
+  root.style.setProperty('--lyric-base', `${typography.base}px`);
+  root.style.setProperty('--lyric-full', `${typography.full}px`);
+  root.style.setProperty('--lyric-spacing', String(typography.spacing));
+  if (state.settings.lyricsAutoFollow === false) {
+    clearLyricResumeTimer();
+    lyricFollow = false;
+    lyricFollowPausedBy = null;
+    // Stop an in-flight centering animation right where it is instead of
+    // letting it keep scrolling after auto-follow was turned off.
+    lyricScrollers().forEach(cancelLyricScrollMotion);
+  }
+}
+
+function lyricAutoFollowEnabled() {
+  return state.settings.lyricsAutoFollow !== false;
+}
+
+// Motion speed is a unitless multiplier on the root. CSS derives every motion
+// token from it (`--motion-*: calc(base * var(--motion-speed))`) and JS asks
+// util.motionMs() for its own timers, so values above 1 move slower and below
+// 1 move faster, live, without rebuilding any surface.
+function clampMotionSpeed(value) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return 1;
+  return Math.min(2, Math.max(0.5, Math.round(numeric * 100) / 100));
+}
+
+function applyMotionSettings() {
+  const speed = clampMotionSpeed(state.settings.motionSpeed);
+  document.documentElement.style.setProperty('--motion-speed', String(speed));
+}
+
+// Interface width presets and visibility classes live on the root/body so a
+// settings change repaints in place. The chosen width is written to
+// `--sidebar-pref`; `--sidebar-w` derives from it so the responsive breakpoint
+// can cap the wide preset on narrow windows without horizontal overflow.
+function applyInterfaceSettings() {
+  const width = ['slim', 'normal', 'wide'].includes(state.settings.sidebarWidth)
+    ? state.settings.sidebarWidth
+    : 'normal';
+  const px = width === 'slim' ? 220 : width === 'wide' ? 310 : 236;
+  document.documentElement.style.setProperty('--sidebar-pref', `${px}px`);
+  document.documentElement.dataset.sidebarWidth = width;
+  document.body.classList.toggle('hide-explicit', state.settings.showExplicitBadge === false);
+  document.body.classList.toggle('hide-track-numbers', state.settings.showTrackNumbers === false);
+}
+
+function clampDownloadConcurrency(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 2;
+  return Math.min(10, Math.max(1, Math.round(number)));
+}
+
+function rangeSettingValue(key) {
+  if (key === 'lyricsFontSizeCustom') return lyricTypography(state.settings).base;
+  if (key === 'lyricsLineSpacingCustom') return lyricTypography(state.settings).spacing;
+  return state.settings[key];
+}
+
+// A slider drag persists through a short debounce. A preset, reset or preset
+// button click for the same key must cancel that pending write first so the
+// stale drag value cannot land after the click.
+function cancelRangePatches(keys) {
+  keys.forEach((key) => {
+    const timer = rangeSettingTimers.get(key);
+    if (timer) clearTimeout(timer);
+    rangeSettingTimers.delete(key);
+  });
+  // Also invalidate any coalesced or in-flight write for these keys so a slow
+  // slider PATCH cannot land after the preset/reset that replaced it.
+  invalidateSettingsPatches(keys);
+}
+
+function updateRangeFill(input, value) {
+  if (!input) return;
+  const min = Number(input.min);
+  const max = Number(input.max);
+  const numeric = Number(value);
+  if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min || !Number.isFinite(numeric)) {
+    return;
+  }
+  const percent = Math.min(100, Math.max(0, ((numeric - min) / (max - min)) * 100));
+  input.style.setProperty('--fill', `${Math.round(percent * 10) / 10}%`);
+}
+
+// Reflect the live settings object into the Appearance/Playback controls that
+// the in-place handlers own. Called on settings:changed and after each drag.
+function patchExpandedSettingsUi() {
+  if (state.route.name !== 'settings') return;
+  const root = $('#view');
+  if (!root) return;
+  IN_PLACE_TOGGLE_KEYS.forEach((key) => {
+    const control = root.querySelector(`.toggle[data-key="${key}"]`);
+    if (!control) return;
+    const value = state.settings[key] !== false;
+    control.classList.toggle('on', value);
+    control.setAttribute('aria-checked', String(value));
+  });
+  root.querySelectorAll('[data-action="settings-range"]').forEach((input) => {
+    // Never fight an active drag or keyboard adjustment: the user's own
+    // input handler already owns this control until it loses focus.
+    if (document.activeElement === input) return;
+    const key = input.dataset.key;
+    const value = Number(rangeSettingValue(key));
+    if (!Number.isFinite(value)) return;
+    input.value = String(value);
+    updateRangeFill(input, value);
+    const label = root.querySelector(`[data-range-value="${key}"]`);
+    if (label) label.textContent = views.formatSettingValue(key, value);
+  });
+  const speed = Number(state.settings.kawarpAnimationSpeed);
+  root.querySelectorAll('[data-action="kawarp-speed-preset"]').forEach((button) => {
+    const active = Number.isFinite(speed) && Math.abs(Number(button.dataset.value) - speed) < 0.001;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  const typography = lyricTypography(state.settings);
+  const fontSize = state.settings.lyricsFontSize || 'medium';
+  root.querySelectorAll('[data-action="lyrics-font-preset"]').forEach((button) => {
+    const active = !typography.customFont && button.dataset.value === fontSize;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  const lineSpacing = state.settings.lyricsLineSpacing || 'normal';
+  root.querySelectorAll('[data-action="lyrics-spacing-preset"]').forEach((button) => {
+    const active = !typography.customSpacing && button.dataset.value === lineSpacing;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  const sleepAction = root.querySelector('select[data-key="sleepDefaultAction"]');
+  if (sleepAction) {
+    const value =
+      state.settings.sleepDefaultAction === 'sleep' || state.settings.sleepDefaultAction === 'shutdown'
+        ? state.settings.sleepDefaultAction
+        : 'pause';
+    sleepAction.value = value;
+  }
+  const motionSpeed = clampMotionSpeed(state.settings.motionSpeed);
+  root.querySelectorAll('[data-action="motion-speed-preset"]').forEach((button) => {
+    const active = Math.abs(Number(button.dataset.value) - motionSpeed) < 0.001;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  const sidebarWidth = ['slim', 'normal', 'wide'].includes(state.settings.sidebarWidth)
+    ? state.settings.sidebarWidth
+    : 'normal';
+  root.querySelectorAll('[data-action="sidebar-width-preset"]').forEach((button) => {
+    const active = button.dataset.value === sidebarWidth;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  const concurrency = clampDownloadConcurrency(state.settings.downloadMaxConcurrent);
+  root.querySelectorAll('[data-download-concurrency-warning]').forEach((warning) => {
+    const level = concurrency >= 5 ? 'danger' : concurrency >= 3 ? 'info' : '';
+    warning.classList.toggle('info', level === 'info');
+    warning.classList.toggle('danger', level === 'danger');
+    if (level) warning.removeAttribute('hidden');
+    else warning.setAttribute('hidden', '');
+    warning.dataset.level = level;
+    const tag = warning.querySelector('.concurrency-warning-tag');
+    if (tag) tag.textContent = level === 'danger' ? '5–10' : level === 'info' ? '3–4' : '';
+  });
+  // Lyric typography values shown next to the blocks update live while a
+  // custom slider drags, without rebuilding Settings.
+  root.querySelectorAll('[data-setting-display="lyricsFontSize"]').forEach((node) => {
+    const text = `${typography.base} px`;
+    if (node.textContent !== text) node.textContent = text;
+  });
+  root.querySelectorAll('[data-setting-display="lyricsLineSpacing"]').forEach((node) => {
+    const text = String(typography.spacing);
+    if (node.textContent !== text) node.textContent = text;
+  });
+  // Equalizer controls: keep a failed save's rollback and preset changes in
+  // sync with the confirmed gains without touching a focused slider.
+  const eq = state.settings.eq || {};
+  const gains = Array.isArray(eq.gains) ? eq.gains : [];
+  root.querySelectorAll('[data-action="eq-band"]').forEach((input) => {
+    if (document.activeElement === input) return;
+    const index = Number(input.dataset.index);
+    const value = Number(gains[index] ?? 0);
+    if (!Number.isFinite(value)) return;
+    if (Number(input.value) !== value) input.value = String(value);
+    const label = root.querySelector(`#eqValue${index}`);
+    if (label) label.textContent = `${value > 0 ? '+' : ''}${value} dB`;
+  });
+  const preamp = Number(eq.preamp ?? 0);
+  const preampInput = root.querySelector('[data-action="eq-preamp"]');
+  if (preampInput && Number.isFinite(preamp)) {
+    if (document.activeElement !== preampInput) {
+      if (Number(preampInput.value) !== preamp) preampInput.value = String(preamp);
+      updateRangeFill(preampInput, preamp);
+    }
+  }
+  const preampLabel = root.querySelector('#eqPreampValue');
+  if (preampLabel && Number.isFinite(preamp)) {
+    const text = `${preamp > 0 ? '+' : ''}${preamp} dB`;
+    if (preampLabel.textContent !== text) preampLabel.textContent = text;
+  }
+  syncEqPresetUi(root, eq);
+}
+
+function syncEqPresetUi(root, eq = {}) {
+  const preset = eq.preset || 'Custom';
+  const known = Object.prototype.hasOwnProperty.call(views.EQ_PRESETS, preset);
+  root.querySelectorAll('[data-action="eq-preset"]').forEach((button) => {
+    const active = known && button.dataset.value === preset;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  const custom = root.querySelector('[data-eq-custom-pill]');
+  if (custom) {
+    const isCustom = preset === 'Custom';
+    custom.classList.toggle('active', isCustom);
+    if (isCustom) custom.removeAttribute('hidden');
+    else custom.setAttribute('hidden', '');
+  }
+}
+
+// A failed debounced save rolls state.settings back, but the control that
+// triggered it may still hold focus (so patchExpandedSettingsUi skips it to
+// protect an active drag or keyboard adjustment). Put the confirmed value back
+// into that control and its label explicitly once the save has failed.
+function restoreSettingControl(key) {
+  if (state.route.name !== 'settings') return;
+  const root = $('#view');
+  if (!root) return;
+  if (key === 'downloadMaxConcurrent') {
+    const value = clampDownloadConcurrency(state.settings.downloadMaxConcurrent);
+    const slider = root.querySelector('[data-action="settings-range"][data-key="downloadMaxConcurrent"]');
+    if (slider) {
+      if (slider.value !== String(value)) slider.value = String(value);
+      updateRangeFill(slider, value);
+    }
+    const rangeLabel = root.querySelector('[data-range-value="downloadMaxConcurrent"]');
+    if (rangeLabel) rangeLabel.textContent = views.formatSettingValue('downloadMaxConcurrent', value);
+    patchExpandedSettingsUi();
+    return;
+  }
+  if (key === 'eq') {
+    const eq = state.settings.eq || {};
+    const gains = Array.isArray(eq.gains) ? eq.gains : [];
+    root.querySelectorAll('[data-action="eq-band"]').forEach((input) => {
+      const index = Number(input.dataset.index);
+      const value = Number(gains[index] ?? 0);
+      if (!Number.isFinite(value)) return;
+      if (Number(input.value) !== value) input.value = String(value);
+      const label = root.querySelector(`#eqValue${index}`);
+      if (label) label.textContent = `${value > 0 ? '+' : ''}${value} dB`;
+    });
+    const preamp = Number(eq.preamp ?? 0);
+    const preampInput = root.querySelector('[data-action="eq-preamp"]');
+    if (preampInput && Number.isFinite(preamp)) {
+      if (Number(preampInput.value) !== preamp) preampInput.value = String(preamp);
+      updateRangeFill(preampInput, preamp);
+    }
+    const preampLabel = root.querySelector('#eqPreampValue');
+    if (preampLabel && Number.isFinite(preamp)) {
+      preampLabel.textContent = `${preamp > 0 ? '+' : ''}${preamp} dB`;
+    }
+    syncEqPresetUi(root, eq);
+    patchExpandedSettingsUi();
+    return;
+  }
+  if (key === 'accent' || key === 'customAccent') {
+    const picker = root.querySelector('#customAccent');
+    const value = state.settings.customAccent || '#f2c46d';
+    if (picker && picker.value !== value) picker.value = value;
+    return;
+  }
+  const input = root.querySelector(`[data-action="settings-range"][data-key="${key}"]`);
+  if (!input) return;
+  const value = Number(rangeSettingValue(key));
+  if (!Number.isFinite(value)) return;
+  if (input.value !== String(value)) input.value = String(value);
+  updateRangeFill(input, value);
+  const label = root.querySelector(`[data-range-value="${key}"]`);
+  if (label) label.textContent = views.formatSettingValue(key, value);
+  patchExpandedSettingsUi();
+}
+
+// Apply a live control drag to the CSS variables, preview instances and DOM in
+// place. The debounced PATCH persists the same value without rebuilding Settings.
+function syncLiveSettingPreview() {
+  fullBg.syncSettings();
+  kawarpPreview.syncPreview();
+  applyLyricSettings();
+  applyMotionSettings();
+  applyInterfaceSettings();
+  patchExpandedSettingsUi();
+}
+
+async function applyEqPreset(preset) {
+  if (!Object.prototype.hasOwnProperty.call(views.EQ_PRESETS, preset)) return false;
+  const gains = [...views.EQ_PRESETS[preset]];
+  clearTimeout(eqPatchTimer);
+  eqPatchTimer = null;
+  invalidateSettingsPatches(['eq']);
+  return patchSettings({ eq: { ...state.settings.eq, preset, gains } });
+}
 
 function toast(message, kind = 'info', options = {}) {
   const root = $('#toastRoot');
@@ -140,7 +605,7 @@ function toast(message, kind = 'info', options = {}) {
     if (hidden) return;
     hidden = true;
     node.classList.remove('show');
-    setTimeout(() => node.remove(), 250);
+    setTimeout(() => node.remove(), motionMs(250));
   };
   const schedule = (delay) => {
     clearTimeout(timer);
@@ -272,7 +737,7 @@ async function openErrorDetails(message, detail = {}) {
   `);
 }
 
-function renderView({ preserveScroll = false } = {}) {
+function renderView({ preserveScroll = false, animate = true } = {}) {
   const view = $('#view');
   if (!view) return;
   // A full render replaces the rows a pointer drag is anchored to. Drop the
@@ -307,13 +772,17 @@ function renderView({ preserveScroll = false } = {}) {
       html = views.viewDownloads();
       break;
     case 'settings':
-      html = views.viewSettings();
+      html = views.viewSettings(route.params, {
+        statsRange: listeningStatsRange,
+        statsSource: listeningStatsSource,
+      });
       break;
     case 'local-playlist':
       html = views.viewLocalPlaylist(state.page);
       break;
     case 'album':
     case 'artist':
+    case 'artist-songs':
     case 'playlist':
       if (state.pageLoading) {
         html = `<div class="page-pad"><div class="skeleton-hero"></div>${skeletonCards(4)}${skeletonRows(6)}</div>`;
@@ -324,7 +793,9 @@ function renderView({ preserveScroll = false } = {}) {
       } else if (route.name === 'album') {
         html = views.viewAlbum(state.page);
       } else if (route.name === 'artist') {
-        html = views.viewArtist(state.page);
+        html = views.viewArtist(state.page, artistCatalogViewOptions());
+      } else if (route.name === 'artist-songs') {
+        html = views.viewArtistSongs(state.page, artistCatalogViewOptions());
       } else {
         html = views.viewRemotePlaylist(state.page);
       }
@@ -336,11 +807,62 @@ function renderView({ preserveScroll = false } = {}) {
   }
 
   view.innerHTML = html;
+  if (route.name === 'settings' && settingsPageId(route) === 'stats') {
+    // The model falls back to All sources when the stored source is gone
+    // (cleared history, restored backup). Keep the module-local filter in sync.
+    const sourceSelect = view.querySelector('[data-stats-source]');
+    if (sourceSelect) listeningStatsSource = sourceSelect.value;
+    // Snapshot the model that produced this DOM. Playing a row records history
+    // synchronously, which can reorder a freshly computed model; stats queues
+    // must keep the row order the user is looking at until the next render.
+    statsViewModel = currentStatsModel();
+  } else {
+    statsViewModel = null;
+  }
+  // A route load rises in; a same-route repaint (library tab, background
+  // refresh) only fades, so the scroll position and surrounding chrome stay
+  // put. Both keyframes animate transform/opacity only, so nothing reflows.
+  const routeKey = `${route.name}:${JSON.stringify(route.params || {})}`;
+  const routeChanged = routeKey !== lastViewRouteKey;
+  const previousWasSettings = lastViewRouteKey.startsWith('settings:');
+  const page = view.querySelector('.page-pad');
+  if (page && animate) page.classList.add(routeChanged ? 'page-enter' : 'page-swap');
+  lastViewRouteKey = routeKey;
   hydrateArtwork(view);
-  if (preserveScroll) view.scrollTop = scroll;
+  if (route.name === 'album') hydrateAlbumArtistArt();
+  if (route.name === 'settings' && settingsPageId(route) === 'stats') scheduleStatsHydration();
+  if (preserveScroll) view.scrollTo({ top: scroll, behavior: 'instant' });
   updateNav();
   updateSearchInput();
-  if (route.name === 'settings') hydrateDiscordPreviewArtwork();
+  applyLyricSettings();
+  if (route.name === 'settings') {
+    const pageId = settingsPageId(route);
+    hydrateDiscordPreviewArtwork();
+    // The live preview canvas only exists while its page is mounted. Attach
+    // starts it; leaving the Background page (or Settings) disposes Kawarp.
+    kawarpPreview.attach(view.querySelector('[data-kawarp-preview]'));
+    kawarpPreview.setTrack(state.player.current);
+    kawarpPreview.setActive(Boolean(pageId === 'background'));
+    kawarpPreview.syncPreview();
+    if (routeChanged) {
+      if (pageId) {
+        if (previousWasSettings || settingsReturnFocusPage === pageId) {
+          view.querySelector('#settingsDetailTitle')?.focus({ preventScroll: true });
+        }
+      } else if (previousWasSettings || lastSettingsPage) {
+        const targetPage = settingsReturnFocusPage || lastSettingsPage;
+        const card = targetPage
+          ? view.querySelector(`[data-action="settings-open"][data-page="${targetPage}"]`)
+          : null;
+        (card || view.querySelector('#settingsRootTitle'))?.focus({ preventScroll: true });
+      }
+    }
+    lastSettingsPage = pageId;
+  } else {
+    lastSettingsPage = '';
+    kawarpPreview.setActive(false);
+    kawarpPreview.dispose();
+  }
 }
 
 // The settings preview can show live artist artwork. Fetch it lazily only
@@ -348,12 +870,14 @@ function renderView({ preserveScroll = false } = {}) {
 // Discord is signed out and no presence update is running.
 function hydrateDiscordPreviewArtwork() {
   if (state.route.name !== 'settings') return;
+  if (!document.querySelector('[data-discord-preview]')) return;
   if (state.settings.discordSmallImage !== 'artist') return;
   const track = state.player.current;
   if (!track?.title || discordArtistThumb(track)) return;
   ensureDiscordArtistThumb(track)
     .then((thumb) => {
       if (!thumb || state.route.name !== 'settings') return;
+      if (!document.querySelector('[data-discord-preview]')) return;
       replaceDiscordPreviewNode();
     })
     .catch(() => {});
@@ -370,8 +894,31 @@ function replaceDiscordPreviewNode() {
 
 function patchDiscordPreview() {
   if (state.route.name !== 'settings') return;
+  if (!document.querySelector('[data-discord-preview]')) return;
   replaceDiscordPreviewNode();
   hydrateDiscordPreviewArtwork();
+}
+
+function patchSettingsTrackLabels() {
+  if (state.route.name !== 'settings') return;
+  const root = $('#view');
+  if (!root) return;
+  const current = state.player.current;
+  const title = String(current?.title || '').trim();
+  const artists = Array.isArray(current?.artists)
+    ? current.artists.map((artist) => artist?.name).filter(Boolean).join(', ')
+    : '';
+  const artist = String(current?.artist || artists || current?.subtitle || '').trim();
+  root.querySelectorAll('[data-settings-track-chip]').forEach((chip) => {
+    const mode = chip.dataset.settingsTrackChip || 'lyrics';
+    if (title) {
+      chip.innerHTML = `<span data-settings-track-title>${esc(title)}</span>${
+        artist ? `<span class="settings-track-artist"> · <span data-settings-track-artist>${esc(artist)}</span></span>` : ''
+      }`;
+    } else {
+      chip.textContent = mode === 'lyrics' ? 'Sample lyrics' : 'No track playing · gradient preview';
+    }
+  });
 }
 
 // Discord status updates can arrive repeatedly while presence syncs. Rebuilding
@@ -380,26 +927,37 @@ function patchDiscordPreview() {
 // session change (login, logout or expiry) still swaps the card.
 function patchDiscordSettingsCard() {
   if (state.route.name !== 'settings') return;
+  const summary = document.querySelector('[data-discord-summary]');
+  if (summary) summary.textContent = state.discord?.loggedIn ? 'Connected' : 'Not connected';
   const card = document.querySelector('.discord-card');
   if (!card) return;
-  if ((card.dataset.discordSignedIn === 'true') !== state.discord.loggedIn) {
+  if ((card.dataset.discordSignedIn === 'true') !== Boolean(state.discord?.loggedIn)) {
     renderView({ preserveScroll: true });
     return;
   }
-  if (!state.discord.loggedIn) return;
   const connection = card.querySelector('[data-discord-connection]');
   if (connection) connection.textContent = views.discordConnectionLine();
   const note = card.querySelector('[data-discord-gateway-note]');
   if (note) note.innerHTML = views.discordGatewayNote();
+  const root = $('#view') || document;
   for (const [key, value] of [
     ['discordRpcEnabled', Boolean(state.settings.discordRpcEnabled)],
     ['discordShowPaused', state.settings.discordShowPaused !== false],
   ]) {
-    const control = card.querySelector(`.toggle[data-key="${key}"]`);
+    const control = root.querySelector(`.toggle[data-key="${key}"]`);
     if (!control) continue;
     control.classList.toggle('on', value);
     control.setAttribute('aria-checked', value ? 'true' : 'false');
   }
+  // Keep the activity selects on the confirmed value too: a failed select save
+  // rolls state.settings back and the rejected option must not stay displayed.
+  root.querySelectorAll('select[data-key]').forEach((control) => {
+    const key = control.dataset.key;
+    if (!key || !key.startsWith('discord')) return;
+    if (!Object.prototype.hasOwnProperty.call(state.settings, key)) return;
+    const value = String(state.settings[key] ?? '');
+    if (control.value !== value) control.value = value;
+  });
 }
 
 function patchDiscordPreviewProgress(time, duration) {
@@ -445,8 +1003,16 @@ function setButtonIcon(button, name, size, filled) {
 
 function setHeartIcon(button, liked, size = 18) {
   if (!button) return;
+  const wasLiked = button.classList.contains('liked');
   button.innerHTML = (liked ? iconFill : icon)('heart', size);
   button.classList.toggle('liked', liked);
+  // Only the off -> on transition pops; re-adding the class after a reflow
+  // restarts the keyframes, so rapid like/unlike never leaves it stuck.
+  if (liked && !wasLiked) {
+    button.classList.remove('like-pop');
+    void button.offsetWidth;
+    button.classList.add('like-pop');
+  }
 }
 
 const SIDEBAR_SYSTEM_PLAYLISTS = new Set(['LM', 'SE', 'WL']);
@@ -655,19 +1221,19 @@ function renderPlayerBar() {
     setButtonIcon(repeat, p.repeat === 'one' ? 'repeatOne' : 'repeat', 18, activeRepeat);
     repeat.title = p.repeat === 'off' ? 'Repeat off' : p.repeat === 'all' ? 'Repeat all' : 'Repeat one';
   }
-  $('#pbMute').innerHTML = icon(p.muted || p.volume === 0 ? 'volumeX' : 'volume', 18);
-  if (!volumeDragging) $('#pbVolume').value = p.muted ? 0 : p.volume;
-  $('#pbVolume').style.setProperty('--vol', `${(p.muted ? 0 : p.volume) * 100}%`);
+  patchBarVolumeUi();
   const lyricsOn = p.panelOpen && p.panelTab === 'lyrics';
   const lyrics = $('#pbLyrics');
   if (lyrics) {
     lyrics.classList.toggle('active', lyricsOn);
+    lyrics.setAttribute('aria-pressed', String(lyricsOn));
     setButtonIcon(lyrics, 'mic', 18, lyricsOn);
   }
   const queueOn = p.panelOpen && p.panelTab === 'queue';
   const queueButton = $('#pbQueue');
   if (queueButton) {
     queueButton.classList.toggle('active', queueOn);
+    queueButton.setAttribute('aria-pressed', String(queueOn));
     setButtonIcon(queueButton, 'queue', 18, queueOn);
   }
   document.body.classList.toggle('has-track', Boolean(track));
@@ -675,22 +1241,57 @@ function renderPlayerBar() {
   const expand = $('#pbExpand');
   if (expand) expand.disabled = !track;
   patchSleepUi();
-  updateProgress(p.time, p.duration);
+  updateProgress(p.time, p.duration, p.buffered);
+}
+
+// Keep CSS custom properties compact so slider fills never show float noise
+// such as 55.00000000000001%.
+function cssPercent(value, digits = 2) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '0%';
+  return `${Number(n.toFixed(digits))}%`;
+}
+
+function patchVolumeButtonIcon(button, key, size) {
+  if (!button) return;
+  const cacheKey = `${key}:${size}`;
+  if (button.dataset.volIcon === cacheKey) return;
+  button.dataset.volIcon = cacheKey;
+  button.innerHTML = icon(key === 'muted' ? 'volumeX' : 'volume', size);
+}
+
+function volumeIconState() {
+  const p = state.player;
+  return p.muted || p.volume === 0 ? 'muted' : 'on';
+}
+
+// One volume model feeds the inline player-bar slider and the Full Player
+// popover slider. Both write player.setVolume(), so the master gain and both
+// sliders stay in lockstep.
+function patchBarVolumeUi() {
+  const p = state.player;
+  const muted = Boolean(p.muted);
+  const button = $('#pbMute');
+  if (button) {
+    patchVolumeButtonIcon(button, volumeIconState(), 18);
+    button.title = muted ? 'Unmute' : 'Mute';
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-pressed', String(p.muted));
+  }
+  const slider = $('#pbVolume');
+  if (slider) {
+    if (!barVolumeDragging) slider.value = String(p.muted ? 0 : p.volume);
+    slider.style.setProperty('--vol', cssPercent((p.muted ? 0 : p.volume) * 100));
+  }
 }
 
 function patchSleepUi() {
   const button = $('#pbSleep');
+  const fullButton = $('#fullSleep');
   const text = $('#sleep-timer-text');
   const snapshot = sleepTimer.getSleepSnapshot();
-  if (button) {
-    const iconState = snapshot.active ? 'active' : 'idle';
-    button.classList.toggle('active', Boolean(snapshot.active));
-    button.title = sleepTimer.sleepStatusLabel();
-    if (button.dataset.sleepIcon !== iconState) {
-      button.dataset.sleepIcon = iconState;
-      button.innerHTML = snapshot.active ? iconFill('moon', 18) : icon('moon', 18);
-    }
-  }
+  patchSleepButton(button, snapshot, 18);
+  patchSleepButton(fullButton, snapshot, 20);
   if (text) {
     const label = snapshot.active ? sleepTimer.sleepBarLabel() : '';
     if (text.textContent !== label) text.textContent = label;
@@ -699,24 +1300,45 @@ function patchSleepUi() {
   if (!snapshot.active) hidePowerCountdown();
 }
 
-function updateProgress(time, duration) {
+function patchSleepButton(button, snapshot, size) {
+  if (!button) return;
+  const iconState = snapshot.active ? 'active' : 'idle';
+  button.classList.toggle('active', Boolean(snapshot.active));
+  button.title = sleepTimer.sleepStatusLabel();
+  const key = `${iconState}:${size}`;
+  if (button.dataset.sleepIcon !== key) {
+    button.dataset.sleepIcon = key;
+    button.innerHTML = snapshot.active ? iconFill('moon', size) : icon('moon', size);
+  }
+}
+
+function updateProgress(time, duration, buffered = state.player.buffered) {
   const current = fmtTime(time);
   const total = fmtTime(duration);
+  const seekPct = duration > 0 ? Math.max(0, Math.min(100, (time / duration) * 100)) : 0;
+  const bufferedEnd = Math.max(Number(time) || 0, Number(buffered) || 0);
+  const bufferedPct = duration > 0 ? Math.max(seekPct, Math.min(100, (bufferedEnd / duration) * 100)) : 0;
   if ($('#pbCurrent')) $('#pbCurrent').textContent = current;
   if ($('#pbDuration')) $('#pbDuration').textContent = total;
   const seek = $('#pbSeek');
-  if (seek && !seekDragging) {
-    const value = duration > 0 ? Math.min(1000, (time / duration) * 1000) : 0;
-    seek.value = String(value);
-    seek.style.setProperty('--seek', `${(value / 1000) * 100}%`);
+  if (seek) {
+    seek.style.setProperty('--buffered', cssPercent(bufferedPct));
+    if (!seekDragging) {
+      const value = duration > 0 ? Math.min(1000, (time / duration) * 1000) : 0;
+      seek.value = String(value);
+      seek.style.setProperty('--seek', cssPercent(seekPct));
+    }
   }
   if ($('#fullCurrent')) $('#fullCurrent').textContent = current;
   if ($('#fullDuration')) $('#fullDuration').textContent = total;
   const fullSeek = $('#fullSeek');
-  if (fullSeek && !seekDragging) {
-    const value = duration > 0 ? Math.min(1000, (time / duration) * 1000) : 0;
-    fullSeek.value = String(value);
-    fullSeek.style.setProperty('--seek', `${(value / 1000) * 100}%`);
+  if (fullSeek) {
+    fullSeek.style.setProperty('--buffered', cssPercent(bufferedPct));
+    if (!seekDragging) {
+      const value = duration > 0 ? Math.min(1000, (time / duration) * 1000) : 0;
+      fullSeek.value = String(value);
+      fullSeek.style.setProperty('--seek', cssPercent(seekPct));
+    }
   }
 }
 
@@ -779,7 +1401,11 @@ function patchLikedPage(id, liked) {
     if (num) {
       const label = String(index + 1).padStart(2, '0');
       num.dataset.num = label;
-      if (!entry.classList.contains('active')) num.textContent = label;
+      if (!entry.classList.contains('active')) {
+        const text = num.querySelector('.track-num-text');
+        if (text) text.innerHTML = `<span class="track-num-index">${label}</span>`;
+        else num.textContent = label;
+      }
     }
   });
   if (!rows.length) renderView({ preserveScroll: true });
@@ -804,7 +1430,12 @@ function patchActiveTrack() {
       return;
     }
     const label = num.dataset.num || String(Number(row.dataset.index || 0) + 1).padStart(2, '0');
-    if (text.textContent.trim() !== label) text.textContent = label;
+    const indexEl = text.querySelector('.track-num-index');
+    if (indexEl) {
+      if (indexEl.textContent !== label) indexEl.textContent = label;
+    } else {
+      text.innerHTML = `<span class="track-num-index">${label}</span>`;
+    }
   });
   qsa('.queue-row[data-action="queue-jump"]').forEach((row) => {
     const active = Number(row.dataset.index) === state.player.index;
@@ -816,7 +1447,12 @@ function patchActiveTrack() {
       return;
     }
     const label = String(Number(row.dataset.index) + 1);
-    if (num.textContent.trim() !== label) num.textContent = label;
+    const indexEl = num.querySelector('.queue-num-index');
+    if (indexEl) {
+      if (indexEl.textContent !== label) indexEl.textContent = label;
+    } else {
+      num.innerHTML = `<span class="queue-num-index">${label}</span>`;
+    }
   });
 }
 
@@ -871,8 +1507,8 @@ function patchTrackMeta(track) {
     if (barArtist) barArtist.innerHTML = artistHtml;
     const panelArtist = $('#panelArtist');
     if (panelArtist) panelArtist.innerHTML = artistHtml;
-    const fullArtist = $('#fullPlayer .full-artist');
-    if (fullArtist) fullArtist.innerHTML = artistHtml;
+    const fullByline = $('#fullPlayer .full-byline');
+    if (fullByline) fullByline.innerHTML = fullBylineHtml(track);
     setArtwork($('#pbArt'), track, 'player');
     setArtwork($('#panelArt'), track, 'player');
     setArtwork($('#fullPlayer .full-art img'), track, 'player');
@@ -888,23 +1524,28 @@ function patchTrackMeta(track) {
   });
 }
 
-function queueHtml() {
+function queueHtml({ safeRemove = false } = {}) {
   const p = state.player;
   if (!p.queue.length) {
     return `<div class="lyrics-empty">${icon('queue', 30)}<h3>The queue is empty</h3><p>Play an album, playlist, or song to fill it up.</p></div>`;
   }
+  // The sidebar replaces the current row's playback on removal. The Full Player
+  // uses the detached-safe removal so taking a row out never stops the song.
+  const removeAction = safeRemove ? 'queue-remove-safe' : 'queue-remove';
   return `<div class="queue-list">${p.queue
     .map(
       (track, index) => `<div class="queue-row ${index === p.index ? 'active' : ''}" data-action="queue-jump" data-id="${esc(
         track.id
       )}" data-context="queue" data-index="${index}">
-        <span class="queue-num">${index === p.index && p.playing ? '<span class="eq-bars"><i></i><i></i><i></i></span>' : index + 1}</span>
+        <span class="queue-num">${
+          index === p.index && p.playing ? views.EQ_BARS : `<span class="queue-num-index">${index + 1}</span>`
+        }</span>
         <span class="queue-art">${artImg(track, 'list')}<span class="art-fallback">${icon('music', 15)}</span></span>
         <span class="queue-info"><strong>${views.titleContent(track)}</strong><small>${views.artistLinks(
           track
         )}</small></span>
         <span class="queue-time">${track.duration ? fmtTime(track.duration) : ''}</span>
-        <button class="icon-btn" data-action="queue-remove" data-index="${index}" title="Remove from queue">${icon(
+        <button class="icon-btn" data-action="${removeAction}" data-id="${esc(track.id)}" data-index="${index}" title="Remove from queue">${icon(
           'close',
           14
         )}</button>
@@ -927,7 +1568,7 @@ function relatedHtml() {
       (track, index) => `<div class="queue-row" data-action="play-related" data-id="${esc(
         track.id
       )}" data-context="related" data-index="${index}">
-        <span class="queue-num">${index + 1}</span>
+        <span class="queue-num"><span class="queue-num-index">${index + 1}</span></span>
         <span class="queue-art">${artImg(track, 'list')}<span class="art-fallback">${icon('music', 15)}</span></span>
         <span class="queue-info"><strong>${views.titleContent(track)}</strong><small>${views.artistLinks(
           track
@@ -945,7 +1586,10 @@ function renderPanel() {
   if (!panel) return;
   panel.classList.toggle('hidden', !p.panelOpen);
   document.body.classList.toggle('panel-closed', !p.panelOpen);
-  if (!p.panelOpen) return;
+  if (!p.panelOpen) {
+    hidePanelScrollbar();
+    return;
+  }
 
   const track = p.current;
   setArtwork($('#panelArt'), track, 'player');
@@ -955,33 +1599,329 @@ function renderPanel() {
     : esc('Your library is ready');
   const album = $('#panelAlbum');
   if (album) {
-    album.textContent = track?.album?.name || '';
-    album.dataset.action = track?.album?.id ? 'open-album' : '';
+    const albumName = track?.album?.name || '';
+    album.textContent = albumName;
+    album.dataset.action = albumName ? 'open-album' : '';
     album.dataset.id = track?.album?.id || '';
-    album.classList.toggle('hidden', !track?.album?.name);
+    album.dataset.name = albumName;
+    album.dataset.artist = track?.album?.artist || track?.artist || '';
+    album.dataset.trackId = track?.id || '';
+    album.classList.toggle('hidden', !albumName);
   }
   qsa('#panelTabs [data-ptab]').forEach((button) => {
-    button.classList.toggle('active', button.dataset.ptab === p.panelTab);
+    const active = button.dataset.ptab === p.panelTab;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', String(active));
   });
 
   const body = $('#panelBody');
+  const previousPanel = body.dataset.panel || '';
   if (!track) {
     body.innerHTML = `<div class="lyrics-empty">${icon('headphones', 34)}<h3>Nothing playing yet</h3><p>Pick a song and the lyrics, queue, and related tracks will show up here.</p></div>`;
+    body.dataset.panel = '';
+    hidePanelScrollbar();
     return;
   }
   if (p.panelTab === 'lyrics') {
-    body.innerHTML = views.renderLyricsHtml(p.lyrics, p.lyricsLoading, p.time);
+    // Plain lyrics and the no-lyrics state keep the footer hidden; only a
+    // real synced source renders the bottom credit line in the sidebar.
+    body.innerHTML = views.renderLyricsHtml(p.lyrics, p.lyricsLoading, p.time, false, true);
     body.dataset.panel = 'lyrics';
+    resetLyricFollow();
   } else if (p.panelTab === 'queue') {
     body.innerHTML = queueHtml();
     body.dataset.panel = 'queue';
+    hidePanelScrollbar();
   } else {
     body.innerHTML = relatedHtml();
     body.dataset.panel = 'related';
+    hidePanelScrollbar();
   }
   hydrateArtwork(body);
+  if (body.dataset.panel && body.dataset.panel !== previousPanel) {
+    body.classList.remove('panel-swap');
+    void body.offsetWidth;
+    body.classList.add('panel-swap');
+  }
   lastActiveLyric = -2;
   updateLyricHighlight();
+  updatePanelScrollbar();
+  const switched = body.dataset.panel && body.dataset.panel !== previousPanel;
+  if (switched && body.dataset.panel !== 'lyrics') {
+    // Queue and Related open at their first row; only lyric follow scrolls.
+    body.scrollTo({ top: 0, behavior: 'instant' });
+  } else if (body.dataset.panel === 'lyrics' && !body.querySelector('.lyric-line')) {
+    // Plain or empty lyrics have no line to center; a tab switch starts at top.
+    body.scrollTo({ top: 0, behavior: 'instant' });
+  }
+}
+
+// The sidebar renders lyrics inside the scrolling .panel-body, while the full
+// player scrolls the .lyrics-scroll list itself. Resolve whichever element
+// actually scrolls instead of assuming the list.
+function lyricScrollerFor(list) {
+  if (!list) return null;
+  if (list.scrollHeight > list.clientHeight + 1) return list;
+  let node = list.parentElement;
+  while (node && node !== document.body) {
+    if (node.scrollHeight > node.clientHeight + 1) {
+      const overflow = getComputedStyle(node).overflowY;
+      if (overflow === 'auto' || overflow === 'scroll') return node;
+    }
+    node = node.parentElement;
+  }
+  return null;
+}
+
+function lyricScrollers() {
+  const scrollers = [];
+  qsa('.lyrics-scroll[data-lyrics-scroll]').forEach((list) => {
+    const scroller = lyricScrollerFor(list);
+    if (scroller && !scrollers.includes(scroller)) scrollers.push(scroller);
+  });
+  return scrollers;
+}
+
+function lyricScrollerFromEvent(event) {
+  const target = event.target;
+  if (!(target instanceof Element)) return null;
+  if (!target.closest('.lyrics-scroll, .panel-body, .full-right')) return null;
+  return lyricScrollers().find((scroller) => scroller === target || scroller.contains(target)) || null;
+}
+
+function activeLyricLine(scroller) {
+  return scroller.querySelector('.lyric-line.active');
+}
+
+function lyricLineVisible(line, scroller) {
+  const lineRect = line.getBoundingClientRect();
+  const box = scroller.getBoundingClientRect();
+  if (lineRect.height <= 0 || box.height <= 0) return false;
+  const visible = Math.min(lineRect.bottom, box.bottom) - Math.max(lineRect.top, box.top);
+  if (visible <= 0) return false;
+  // A line clipped by the edge still counts: 10% of its height or a few
+  // pixels is enough to resume following, so a half-visible line is not
+  // mistaken for an off-screen one.
+  return visible >= LYRIC_VISIBLE_MIN_PX || visible / lineRect.height >= LYRIC_VISIBLE_RATIO;
+}
+
+function centerLyricLine(line, scroller, { instant = false } = {}) {
+  // Measure the line's real layout box. offsetHeight is the wrapped height,
+  // so a 2-3 line lyric is centered by its full height instead of its first
+  // line, and offsetTop is taken in the scroller's own content coordinates.
+  const height = line.offsetHeight;
+  const box = scroller.getBoundingClientRect();
+  const lineTop = line.getBoundingClientRect().top - box.top + scroller.scrollTop;
+  const target = lineTop - (scroller.clientHeight - height) / 2;
+  scrollLyricTo(scroller, target, { instant });
+}
+
+// A lyric centering scroll is a short, cancelable ease-out over
+// LYRIC_SCROLL_DURATION_MS. One animation per scroller: a new active line
+// retargets from wherever the list currently sits instead of queueing behind
+// the previous one, and a manual gesture cancels it in place.
+function stopLyricScrollAnim(scroller) {
+  const anim = lyricScrollAnimations.get(scroller);
+  if (!anim) return false;
+  if (anim.frame) cancelAnimationFrame(anim.frame);
+  lyricScrollAnimations.delete(scroller);
+  return true;
+}
+
+function scrollLyricTo(scroller, top, { instant = !motionAllowed() } = {}) {
+  const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const target = Math.max(0, Math.min(max, top));
+  const from = scroller.scrollTop;
+  const animating = lyricScrollAnimations.has(scroller);
+  stopLyricScrollAnim(scroller);
+  if (instant || !motionAllowed() || Math.abs(target - from) < 1) {
+    if (animating || Math.abs(target - from) >= 1) {
+      scroller.scrollTo({ top: target, behavior: 'instant' });
+    }
+    return;
+  }
+  const startedAt = performance.now();
+  const duration = motionMs(LYRIC_SCROLL_DURATION_MS);
+  const anim = { frame: 0, from, target, startedAt, duration };
+  const step = (now) => {
+    if (lyricScrollAnimations.get(scroller) !== anim) return;
+    const t = duration > 0 ? Math.min(1, (now - startedAt) / duration) : 1;
+    // Cubic ease-out: quick takeoff, gentle landing, no overshoot.
+    const eased = 1 - Math.pow(1 - t, 3);
+    if (t >= 1 || !motionAllowed()) {
+      lyricScrollAnimations.delete(scroller);
+      scroller.scrollTo({ top: target, behavior: 'instant' });
+      return;
+    }
+    scroller.scrollTo({ top: from + (target - from) * eased, behavior: 'instant' });
+    anim.frame = requestAnimationFrame(step);
+  };
+  lyricScrollAnimations.set(scroller, anim);
+  anim.frame = requestAnimationFrame(step);
+}
+
+function centerActiveLyrics() {
+  hideFullScrollbarIfLyrics();
+  hidePanelScrollbarIfLyrics();
+  if (!lyricAutoFollowEnabled()) return;
+  const instant = !motionAllowed();
+  lyricScrollers().forEach((scroller) => {
+    const line = activeLyricLine(scroller);
+    if (line) centerLyricLine(line, scroller, { instant });
+  });
+}
+
+function clearLyricResumeTimer() {
+  if (lyricResumeTimer) {
+    clearTimeout(lyricResumeTimer);
+    lyricResumeTimer = null;
+  }
+}
+
+// A centering scroll can still be animating when a wheel/touch gesture starts.
+// Stop the frame at the displayed offset so it cannot keep dragging the list
+// under the pointer, and pin any native scroll animation too.
+function cancelLyricScrollMotion(scroller) {
+  if (!scroller) return;
+  const animating = stopLyricScrollAnim(scroller);
+  if (animating) scroller.scrollTo({ top: scroller.scrollTop, behavior: 'instant' });
+}
+
+function scheduleLyricFollowResume(scroller) {
+  clearLyricResumeTimer();
+  if (!lyricAutoFollowEnabled()) return;
+  lyricResumeTimer = setTimeout(() => {
+    lyricResumeTimer = null;
+    // A newer gesture must always get a full quiet window.
+    if (Date.now() - lyricInputAt < LYRIC_FOLLOW_RESUME_MS) return;
+    // Holding a scrollbar thumb is still manual input; wait it out.
+    if (fullScrollbarDrag || panelScrollbarDrag) {
+      scheduleLyricFollowResume(scroller);
+      return;
+    }
+    if (scroller && document.contains(scroller)) {
+      const line = activeLyricLine(scroller);
+      // An off-screen active line keeps following paused with no timer; a new
+      // active line or a manual scroll will schedule the next check.
+      if (line && !lyricLineVisible(line, scroller)) return;
+    }
+    lyricFollow = true;
+    lyricFollowPausedBy = null;
+    centerActiveLyrics();
+  }, LYRIC_FOLLOW_RESUME_MS);
+}
+
+function scheduleResumeIfVisible(scroller) {
+  if (!lyricAutoFollowEnabled()) return;
+  if (!scroller || !document.contains(scroller)) return;
+  const line = activeLyricLine(scroller);
+  if (line && lyricLineVisible(line, scroller)) scheduleLyricFollowResume(scroller);
+}
+
+function pauseLyricFollow(scroller) {
+  if (!lyricAutoFollowEnabled()) return;
+  lyricFollow = false;
+  if (scroller) lyricFollowPausedBy = scroller;
+  clearLyricResumeTimer();
+  scheduleResumeIfVisible(scroller || lyricFollowPausedBy);
+}
+
+// A genuine input must win immediately, even before the browser dispatches the
+// scroll it causes: stop following, cancel an in-flight smooth centering scroll
+// and start the quiet window from this gesture.
+function markLyricInput(scroller) {
+  if (!scroller) return;
+  lyricInputAt = Date.now();
+  if (!lyricAutoFollowEnabled()) {
+    clearLyricResumeTimer();
+    lyricFollow = false;
+    return;
+  }
+  lyricFollow = false;
+  lyricFollowPausedBy = scroller;
+  clearLyricResumeTimer();
+  lyricScrollers().forEach(cancelLyricScrollMotion);
+  scheduleResumeIfVisible(scroller);
+}
+
+function resetLyricFollow() {
+  const enabled = lyricAutoFollowEnabled();
+  lyricFollow = enabled;
+  lyricFollowPausedBy = null;
+  clearLyricResumeTimer();
+  hideFullScrollbarIfLyrics();
+  hidePanelScrollbarIfLyrics();
+}
+
+// Follow resumes only after a genuine input gesture. Programmatic centering
+// fires scroll events too, so the scroll handler trusts recent wheel, touch,
+// drag and key input instead of the scroll event alone.
+function bindLyricFollow() {
+  document.addEventListener(
+    'wheel',
+    (event) => {
+      const scroller = lyricScrollerFromEvent(event);
+      if (scroller) markLyricInput(scroller);
+    },
+    { passive: true }
+  );
+  document.addEventListener(
+    'touchmove',
+    (event) => {
+      const scroller = lyricScrollerFromEvent(event);
+      if (scroller) markLyricInput(scroller);
+    },
+    { passive: true }
+  );
+  document.addEventListener('pointerdown', (event) => {
+    const scroller = lyricScrollerFromEvent(event);
+    if (!scroller) {
+      lyricPointerAnchor = null;
+      return;
+    }
+    lyricPointerAnchor = { x: event.clientX, y: event.clientY, scroller };
+    const box = scroller.getBoundingClientRect();
+    if (event.clientX >= box.left + scroller.clientWidth) markLyricInput(scroller);
+  });
+  document.addEventListener('pointermove', (event) => {
+    if (!lyricPointerAnchor) return;
+    if (
+      Math.abs(event.clientX - lyricPointerAnchor.x) < 4 &&
+      Math.abs(event.clientY - lyricPointerAnchor.y) < 4
+    ) {
+      return;
+    }
+    markLyricInput(lyricPointerAnchor.scroller);
+  });
+  const endPointer = () => {
+    lyricPointerAnchor = null;
+  };
+  document.addEventListener('pointerup', endPointer);
+  document.addEventListener('pointercancel', endPointer);
+  window.addEventListener('blur', endPointer);
+  document.addEventListener('keydown', (event) => {
+    if (!LYRIC_SCROLL_KEYS.has(event.key)) return;
+    const scroller = lyricScrollerFromEvent(event);
+    if (scroller) markLyricInput(scroller);
+  });
+  document.addEventListener(
+    'scroll',
+    (event) => {
+      const scroller = lyricScrollerFromEvent(event);
+      if (!scroller) return;
+      if (lyricFollow) {
+        // A scroll without a caught input still counts as manual when it lands
+        // inside the input window (for example a scrollbar track click).
+        if (Date.now() - lyricInputAt <= LYRIC_INPUT_WINDOW_MS) pauseLyricFollow(scroller);
+        return;
+      }
+      if (lyricFollowPausedBy && scroller !== lyricFollowPausedBy) return;
+      // Every manual scroll tick restarts the quiet window and re-checks whether
+      // the active line is on screen yet.
+      scheduleResumeIfVisible(scroller);
+    },
+    true
+  );
 }
 
 function updateLyricHighlight() {
@@ -998,24 +1938,781 @@ function updateLyricHighlight() {
   qsa('.lyric-line').forEach((line) => {
     line.classList.toggle('active', Number(line.dataset.index) === active);
   });
-  const activeLine = document.querySelector(`.lyric-line[data-index="${active}"]`);
-  if (activeLine) {
-    const container = activeLine.closest('.lyrics-scroll');
-    if (container) {
-      const top = activeLine.offsetTop - container.clientHeight / 2 + activeLine.clientHeight / 2;
-      container.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
-    }
+  if (active < 0) return;
+  // Auto-follow off keeps the active-line highlight updating but never centers
+  // the list or schedules the 3 s resume.
+  if (!lyricAutoFollowEnabled()) return;
+  if (lyricFollow) {
+    centerActiveLyrics();
+    return;
   }
+  if (lyricResumeTimer) return;
+  const scroller =
+    lyricFollowPausedBy && document.contains(lyricFollowPausedBy)
+      ? lyricFollowPausedBy
+      : lyricScrollers()[0];
+  if (!scroller) return;
+  const line = activeLyricLine(scroller);
+  if (line && lyricLineVisible(line, scroller)) scheduleLyricFollowResume(scroller);
 }
 
 let fullPlayerKey = '';
+// The overlay animates in with `fullIn` and out with `fullOut`. `closing` keeps
+// the painted node for one beat so the fade is visible; `hidden` removes it.
+const FULL_EXIT_MS = 340;
+let fullCloseTimer = 0;
 
-function fullPlayerLyricsHtml() {
+const FULL_PLAYER_TABS = ['lyrics', 'queue', 'related'];
+
+function fullPlayerTab() {
+  const tab = state.player.fullTab;
+  return FULL_PLAYER_TABS.includes(tab) ? tab : 'lyrics';
+}
+
+// One muted line under the title: artist links, then the album when known and
+// any other release the song appears on.
+function fullBylineHtml(track) {
+  track = withArtistCatalogReleases(track);
+  const artist = views.artistLinks(track) || esc('Unknown artist');
+  let album = '';
+  if (track.album?.name) {
+    album = `<span class="full-byline-dot" aria-hidden="true">•</span><button class="full-album" data-action="open-album" data-id="${esc(
+      track.album?.id || ''
+    )}" data-name="${esc(track.album.name)}" data-artist="${esc(
+      track.album?.artist || track.artist || ''
+    )}" data-track-id="${esc(track.id || '')}" title="${esc(track.album.name)}">${esc(
+      track.album.name
+    )}</button>`;
+    const releases = releaseListForTrack(track);
+    if (releases.length > 1) {
+      let primaryIndex = track.album?.id
+        ? releases.findIndex((release) => release.id === track.album.id)
+        : -1;
+      if (primaryIndex < 0) {
+        primaryIndex = releases.findIndex((release) => release.title === track.album.name);
+      }
+      if (primaryIndex < 0) primaryIndex = 0;
+      releases.forEach((release, index) => {
+        if (index === primaryIndex) return;
+        album += `<span class="full-byline-dot" aria-hidden="true">•</span><button class="full-album" data-action="open-album" data-id="${esc(
+          release.id || ''
+        )}" data-name="${esc(release.title || '')}" data-artist="${esc(
+          track.album?.artist || track.artist || ''
+        )}" data-track-id="${esc(track.id || '')}" title="${esc(
+          release.title || ''
+        )}">${esc(release.title || '')}</button>`;
+      });
+    }
+  }
+  return `<span class="full-artist">${artist}</span>${album}`;
+}
+
+// The pill is a direct grid child above the right column, so the panel content
+// starts level with the cover instead of below the tabs.
+function fullPlayerTabsHtml() {
+  const tab = fullPlayerTab();
+  const tabs = FULL_PLAYER_TABS.map((name) => {
+    const label = name === 'lyrics' ? 'Lyrics' : name === 'queue' ? 'Queue' : 'Related';
+    const active = name === tab;
+    return `<button class="full-tab ${active ? 'active' : ''}" role="tab" aria-selected="${active}" data-action="full-tab" data-ftab="${name}">${label}</button>`;
+  }).join('');
+  return `<div class="full-tab-bar">
+      <div class="full-tabs" role="tablist" aria-label="Now playing details">${tabs}</div>
+    </div>`;
+}
+
+function fullPlayerPanelHtml() {
   const p = state.player;
-  return `<div class="full-lyrics-head"><span>Lyrics</span><span class="lyrics-badge">${esc(
-    p.lyrics?.source || ''
-  )}</span></div>
-    ${views.renderLyricsHtml(p.lyrics, p.lyricsLoading, p.time, true)}`;
+  const tab = fullPlayerTab();
+  const body =
+    tab === 'queue'
+      ? queueHtml({ safeRemove: true })
+      : tab === 'related'
+      ? relatedHtml()
+      : views.renderLyricsHtml(p.lyrics, p.lyricsLoading, p.time, true, true);
+  return `<div class="full-panel">
+    <div class="full-tab-body" data-full-body data-panel="${tab}">${body}</div>
+  </div>`;
+}
+
+function fullPanelScroller(overlay) {
+  return overlay.querySelector('.full-tab-body > .lyrics-scroll, .full-tab-body > .queue-list');
+}
+
+// The Full Player scrolls inside lyrics, queue and related. A thin overlay
+// thumb sits on the panel's right edge, tracks the active list and fades after
+// a couple of idle seconds; the native scrollbar would reserve a gutter and
+// could not fade on its own.
+const FULL_SCROLLBAR_HIDE_MS = 2000;
+const FULL_SCROLLBAR_INPUT_WINDOW_MS = 1000;
+const FULL_SCROLLBAR_KEYS = new Set([
+  'ArrowUp',
+  'ArrowDown',
+  'PageUp',
+  'PageDown',
+  'Home',
+  'End',
+  ' ',
+]);
+let fullScrollbarHideTimer = 0;
+let fullScrollbarInputAt = 0;
+let fullScrollbarHovering = false;
+let fullScrollbarDrag = null;
+let fullScrollbarAbort = null;
+let fullScrollbarObserver = null;
+
+function fullScrollbarBar() {
+  return $('#fullPlayer [data-full-scrollbar]');
+}
+
+function fullScrollbarCanScroll(scroller) {
+  return Boolean(scroller) && scroller.scrollHeight > scroller.clientHeight + 1;
+}
+
+function markFullScrollbarInput() {
+  fullScrollbarInputAt = Date.now();
+}
+
+// Lyric centering scrolls the list programmatically and fires scroll events.
+// Only a recent wheel/touch/key gesture (or a thumb drag) counts as intent.
+function fullScrollbarInputRecent() {
+  return Date.now() - fullScrollbarInputAt <= FULL_SCROLLBAR_INPUT_WINDOW_MS;
+}
+
+function hideFullScrollbar() {
+  clearTimeout(fullScrollbarHideTimer);
+  fullScrollbarHideTimer = 0;
+  fullScrollbarInputAt = 0;
+  fullScrollbarHovering = false;
+  fullScrollbarDrag = null;
+  const bar = fullScrollbarBar();
+  if (bar) bar.classList.remove('visible', 'dragging');
+}
+
+function updateFullScrollbar(scroller = null) {
+  const overlay = $('#fullPlayer');
+  const bar = fullScrollbarBar();
+  if (!overlay || !bar) return;
+  const target = scroller || fullPanelScroller(overlay);
+  if (!fullScrollbarCanScroll(target) || overlay.classList.contains('cover-centered')) {
+    bar.classList.remove('visible');
+    return;
+  }
+  const track = bar.clientHeight;
+  const thumb = bar.firstElementChild;
+  if (!track || !thumb) return;
+  const thumbHeight = Math.max(32, Math.round(track * (target.clientHeight / target.scrollHeight)));
+  const maxScroll = Math.max(1, target.scrollHeight - target.clientHeight);
+  const maxTop = Math.max(0, track - thumbHeight);
+  const top = Math.round((Math.min(maxScroll, Math.max(0, target.scrollTop)) / maxScroll) * maxTop);
+  thumb.style.height = `${thumbHeight}px`;
+  thumb.style.transform = `translateY(${top}px)`;
+}
+
+function scheduleFullScrollbarHide() {
+  clearTimeout(fullScrollbarHideTimer);
+  fullScrollbarHideTimer = setTimeout(() => {
+    fullScrollbarHideTimer = 0;
+    if (fullScrollbarHovering || fullScrollbarDrag) return;
+    fullScrollbarBar()?.classList.remove('visible');
+  }, FULL_SCROLLBAR_HIDE_MS);
+}
+
+function showFullScrollbar() {
+  const overlay = $('#fullPlayer');
+  const bar = fullScrollbarBar();
+  const scroller = fullPanelScroller(overlay);
+  if (!bar || !fullScrollbarCanScroll(scroller)) return;
+  if (overlay.classList.contains('cover-centered')) return;
+  updateFullScrollbar(scroller);
+  bar.classList.add('visible');
+  clearTimeout(fullScrollbarHideTimer);
+  fullScrollbarHideTimer = 0;
+  if (!fullScrollbarHovering && !fullScrollbarDrag) scheduleFullScrollbarHide();
+}
+
+function onFullScrollbarScroll(scroller) {
+  updateFullScrollbar(scroller);
+  if (fullScrollbarDrag || fullScrollbarInputRecent()) showFullScrollbar();
+}
+
+// Centering the active lyric is programmatic. When follow resumes, any bar left
+// over from the manual scroll that paused it must go away.
+function hideFullScrollbarIfLyrics() {
+  // Never tear down the bar (or its drag state) under a held thumb.
+  if (fullScrollbarDrag) return;
+  if (state.player.fullOpen && fullPlayerTab() === 'lyrics') hideFullScrollbar();
+}
+
+function startFullScrollbarDrag(event) {
+  if (event.button !== 0) return;
+  const bar = fullScrollbarBar();
+  const scroller = fullPanelScroller($('#fullPlayer'));
+  const thumb = bar?.firstElementChild;
+  if (!bar || !thumb || !fullScrollbarCanScroll(scroller)) return;
+  event.preventDefault();
+  // Dragging the lyric scrollbar is manual input: pause follow and cancel an
+  // in-flight centering scroll so the thumb and the text cannot fight.
+  if (fullPlayerTab() === 'lyrics') markLyricInput(scroller);
+  fullScrollbarDrag = {
+    pointerId: event.pointerId,
+    startY: event.clientY,
+    startScroll: scroller.scrollTop,
+    bar,
+    thumb,
+    scroller,
+  };
+  clearTimeout(fullScrollbarHideTimer);
+  fullScrollbarHideTimer = 0;
+  markFullScrollbarInput();
+  bar.classList.add('visible', 'dragging');
+  try {
+    thumb.setPointerCapture(event.pointerId);
+  } catch {}
+}
+
+function moveFullScrollbarDrag(event) {
+  const drag = fullScrollbarDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  event.preventDefault();
+  const maxTop = Math.max(1, drag.bar.clientHeight - drag.thumb.offsetHeight);
+  const maxScroll = Math.max(1, drag.scroller.scrollHeight - drag.scroller.clientHeight);
+  // A thumb drag must track the pointer, not glide behind it.
+  drag.scroller.scrollTo({
+    top: drag.startScroll + ((event.clientY - drag.startY) / maxTop) * maxScroll,
+    behavior: 'instant',
+  });
+  updateFullScrollbar(drag.scroller);
+}
+
+function endFullScrollbarDrag(event) {
+  const drag = fullScrollbarDrag;
+  if (!drag || (event && event.pointerId !== drag.pointerId)) return;
+  fullScrollbarDrag = null;
+  drag.bar.classList.remove('dragging');
+  try {
+    drag.thumb.releasePointerCapture(drag.pointerId);
+  } catch {}
+  scheduleFullScrollbarHide();
+}
+
+function mountFullScrollbar() {
+  const overlay = $('#fullPlayer');
+  if (!overlay) return;
+  fullScrollbarAbort?.abort();
+  fullScrollbarAbort = null;
+  fullScrollbarHovering = false;
+  fullScrollbarDrag = null;
+  const body = overlay.querySelector('[data-full-body]');
+  const scroller = fullPanelScroller(overlay);
+  if (!body || !scroller) return;
+  // Keyboard scrolling needs a focusable list; arrows/page/home/end/space then
+  // scroll it natively and our key handler reveals the bar.
+  scroller.tabIndex = 0;
+  let bar = body.querySelector('[data-full-scrollbar]');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.className = 'full-scrollbar';
+    bar.dataset.fullScrollbar = '';
+    bar.setAttribute('aria-hidden', 'true');
+    const thumb = document.createElement('span');
+    thumb.className = 'full-scrollbar-thumb';
+    bar.appendChild(thumb);
+    body.appendChild(bar);
+  }
+  const controller = new AbortController();
+  fullScrollbarAbort = controller;
+  const { signal } = controller;
+  const markManual = () => {
+    markFullScrollbarInput();
+    showFullScrollbar();
+  };
+  scroller.addEventListener('scroll', () => onFullScrollbarScroll(scroller), { signal, passive: true });
+  scroller.addEventListener('wheel', markManual, { signal, passive: true });
+  scroller.addEventListener('touchstart', markManual, { signal, passive: true });
+  scroller.addEventListener('touchmove', markManual, { signal, passive: true });
+  scroller.addEventListener(
+    'pointerenter',
+    () => {
+      // Hover alone must not reveal the bar; once it is up, hover holds it.
+      if (bar.classList.contains('visible')) fullScrollbarHovering = true;
+    },
+    { signal }
+  );
+  scroller.addEventListener(
+    'pointerleave',
+    () => {
+      fullScrollbarHovering = false;
+      if (!fullScrollbarDrag) scheduleFullScrollbarHide();
+    },
+    { signal }
+  );
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (!FULL_SCROLLBAR_KEYS.has(event.key) && event.code !== 'Space') return;
+      if (!(event.target instanceof Element)) return;
+      if (event.target !== scroller && !scroller.contains(event.target)) return;
+      markManual();
+    },
+    { signal }
+  );
+  const thumb = bar.firstElementChild;
+  thumb.addEventListener('pointerdown', startFullScrollbarDrag, { signal });
+  thumb.addEventListener('pointermove', moveFullScrollbarDrag, { signal });
+  thumb.addEventListener('pointerup', endFullScrollbarDrag, { signal });
+  thumb.addEventListener('pointercancel', endFullScrollbarDrag, { signal });
+  bar.addEventListener(
+    'pointerenter',
+    () => {
+      if (bar.classList.contains('visible')) fullScrollbarHovering = true;
+    },
+    { signal }
+  );
+  bar.addEventListener(
+    'pointerleave',
+    () => {
+      fullScrollbarHovering = false;
+      if (!fullScrollbarDrag) scheduleFullScrollbarHide();
+    },
+    { signal }
+  );
+  if (!fullScrollbarObserver) {
+    fullScrollbarObserver = new ResizeObserver(() => updateFullScrollbar());
+  }
+  fullScrollbarObserver.disconnect();
+  fullScrollbarObserver.observe(scroller);
+  fullScrollbarObserver.observe(body);
+  updateFullScrollbar(scroller);
+}
+
+// The sidebar uses its own overlay thumb over the persistent #panelBody
+// scroller. It shares the Full Player feel (4px thumb, 2s idle fade, input-only
+// reveal) but keeps independent timers so the two surfaces never clash.
+const PANEL_SCROLLBAR_HIDE_MS = 2000;
+const PANEL_SCROLLBAR_INPUT_WINDOW_MS = 1000;
+let panelScrollbarHideTimer = 0;
+let panelScrollbarInputAt = 0;
+let panelScrollbarHovering = false;
+let panelScrollbarDrag = null;
+let panelScrollbarObserver = null;
+
+function panelScrollbarBar() {
+  return $('#nowPanel [data-panel-scrollbar]');
+}
+
+function panelScrollbarScroller() {
+  return $('#panelBody');
+}
+
+function panelScrollbarCanScroll(scroller) {
+  return Boolean(scroller) && scroller.scrollHeight > scroller.clientHeight + 1;
+}
+
+function markPanelScrollbarInput() {
+  panelScrollbarInputAt = Date.now();
+}
+
+function panelScrollbarInputRecent() {
+  return Date.now() - panelScrollbarInputAt <= PANEL_SCROLLBAR_INPUT_WINDOW_MS;
+}
+
+function hidePanelScrollbar() {
+  clearTimeout(panelScrollbarHideTimer);
+  panelScrollbarHideTimer = 0;
+  panelScrollbarInputAt = 0;
+  panelScrollbarHovering = false;
+  panelScrollbarDrag = null;
+  const bar = panelScrollbarBar();
+  if (bar) bar.classList.remove('visible', 'dragging');
+}
+
+function updatePanelScrollbar(scroller = null) {
+  const panel = $('#nowPanel');
+  const bar = panelScrollbarBar();
+  if (!panel || !bar) return;
+  const target = scroller || panelScrollbarScroller();
+  if (!state.player.panelOpen || !panelScrollbarCanScroll(target)) {
+    bar.classList.remove('visible');
+    return;
+  }
+  const track = bar.clientHeight;
+  const thumb = bar.firstElementChild;
+  if (!track || !thumb) return;
+  const thumbHeight = Math.max(32, Math.round(track * (target.clientHeight / target.scrollHeight)));
+  const maxScroll = Math.max(1, target.scrollHeight - target.clientHeight);
+  const maxTop = Math.max(0, track - thumbHeight);
+  const top = Math.round((Math.min(maxScroll, Math.max(0, target.scrollTop)) / maxScroll) * maxTop);
+  thumb.style.height = `${thumbHeight}px`;
+  thumb.style.transform = `translateY(${top}px)`;
+}
+
+function schedulePanelScrollbarHide() {
+  clearTimeout(panelScrollbarHideTimer);
+  panelScrollbarHideTimer = setTimeout(() => {
+    panelScrollbarHideTimer = 0;
+    if (panelScrollbarHovering || panelScrollbarDrag) return;
+    panelScrollbarBar()?.classList.remove('visible');
+  }, PANEL_SCROLLBAR_HIDE_MS);
+}
+
+function showPanelScrollbar() {
+  const bar = panelScrollbarBar();
+  const scroller = panelScrollbarScroller();
+  if (!bar || !state.player.panelOpen || !panelScrollbarCanScroll(scroller)) return;
+  updatePanelScrollbar(scroller);
+  bar.classList.add('visible');
+  clearTimeout(panelScrollbarHideTimer);
+  panelScrollbarHideTimer = 0;
+  if (!panelScrollbarHovering && !panelScrollbarDrag) schedulePanelScrollbarHide();
+}
+
+function onPanelScrollbarScroll(scroller) {
+  updatePanelScrollbar(scroller);
+  if (panelScrollbarDrag || panelScrollbarInputRecent()) showPanelScrollbar();
+}
+
+// Auto-follow centering is programmatic. Hide the thumb so a manual scroll
+// that paused follow does not leave the bar over an automatic re-center.
+function hidePanelScrollbarIfLyrics() {
+  // Never tear down the bar (or its drag state) under a held thumb.
+  if (panelScrollbarDrag) return;
+  if (state.player.panelOpen && state.player.panelTab === 'lyrics') hidePanelScrollbar();
+}
+
+function startPanelScrollbarDrag(event) {
+  if (event.button !== 0) return;
+  const bar = panelScrollbarBar();
+  const scroller = panelScrollbarScroller();
+  const thumb = bar?.firstElementChild;
+  if (!bar || !thumb || !panelScrollbarCanScroll(scroller)) return;
+  event.preventDefault();
+  // Dragging the lyric scrollbar is manual input: pause follow just like a
+  // wheel or touch gesture so auto-centering cannot fight the drag.
+  if (state.player.panelTab === 'lyrics') markLyricInput(scroller);
+  panelScrollbarDrag = {
+    pointerId: event.pointerId,
+    startY: event.clientY,
+    startScroll: scroller.scrollTop,
+    bar,
+    thumb,
+    scroller,
+  };
+  clearTimeout(panelScrollbarHideTimer);
+  panelScrollbarHideTimer = 0;
+  markPanelScrollbarInput();
+  bar.classList.add('visible', 'dragging');
+  try {
+    thumb.setPointerCapture(event.pointerId);
+  } catch {}
+}
+
+function movePanelScrollbarDrag(event) {
+  const drag = panelScrollbarDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  event.preventDefault();
+  const maxTop = Math.max(1, drag.bar.clientHeight - drag.thumb.offsetHeight);
+  const maxScroll = Math.max(1, drag.scroller.scrollHeight - drag.scroller.clientHeight);
+  // .panel-body uses smooth scrolling for lyric centering; a thumb drag must
+  // track the pointer immediately instead of easing behind it.
+  drag.scroller.scrollTo({
+    top: drag.startScroll + ((event.clientY - drag.startY) / maxTop) * maxScroll,
+    behavior: 'instant',
+  });
+  updatePanelScrollbar(drag.scroller);
+}
+
+function endPanelScrollbarDrag(event) {
+  const drag = panelScrollbarDrag;
+  if (!drag || (event && event.pointerId !== drag.pointerId)) return;
+  panelScrollbarDrag = null;
+  drag.bar.classList.remove('dragging');
+  try {
+    drag.thumb.releasePointerCapture(drag.pointerId);
+  } catch {}
+  schedulePanelScrollbarHide();
+}
+
+function bindPanelScrollbar() {
+  const bar = panelScrollbarBar();
+  const scroller = panelScrollbarScroller();
+  if (!bar || !scroller) return;
+  const markManual = () => {
+    markPanelScrollbarInput();
+    showPanelScrollbar();
+  };
+  scroller.addEventListener('scroll', () => onPanelScrollbarScroll(scroller), { passive: true });
+  scroller.addEventListener('wheel', markManual, { passive: true });
+  scroller.addEventListener('touchstart', markManual, { passive: true });
+  scroller.addEventListener('touchmove', markManual, { passive: true });
+  scroller.addEventListener('pointerenter', () => {
+    // Hover alone must not reveal the bar; once it is up, hover holds it.
+    if (bar.classList.contains('visible')) panelScrollbarHovering = true;
+  });
+  scroller.addEventListener('pointerleave', () => {
+    panelScrollbarHovering = false;
+    if (!panelScrollbarDrag) schedulePanelScrollbarHide();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (!FULL_SCROLLBAR_KEYS.has(event.key) && event.code !== 'Space') return;
+    if (!(event.target instanceof Element)) return;
+    if (event.target !== scroller && !scroller.contains(event.target)) return;
+    markManual();
+  });
+  const thumb = bar.firstElementChild;
+  thumb.addEventListener('pointerdown', startPanelScrollbarDrag);
+  thumb.addEventListener('pointermove', movePanelScrollbarDrag);
+  thumb.addEventListener('pointerup', endPanelScrollbarDrag);
+  thumb.addEventListener('pointercancel', endPanelScrollbarDrag);
+  bar.addEventListener('pointerenter', () => {
+    if (bar.classList.contains('visible')) panelScrollbarHovering = true;
+  });
+  bar.addEventListener('pointerleave', () => {
+    panelScrollbarHovering = false;
+    if (!panelScrollbarDrag) schedulePanelScrollbarHide();
+  });
+  if (!panelScrollbarObserver) {
+    panelScrollbarObserver = new ResizeObserver(() => updatePanelScrollbar());
+  }
+  panelScrollbarObserver.observe(scroller);
+  panelScrollbarObserver.observe(bar);
+  updatePanelScrollbar(scroller);
+}
+
+function patchFullPlayerTabs() {
+  const overlay = $('#fullPlayer');
+  if (!overlay || !state.player.fullOpen) return;
+  const tab = fullPlayerTab();
+  overlay.querySelectorAll('[data-ftab]').forEach((button) => {
+    const active = button.dataset.ftab === tab;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', String(active));
+  });
+}
+
+function renderFullPlayerPanel({ center = false, preserveScroll = false } = {}) {
+  const overlay = $('#fullPlayer');
+  if (!overlay || !state.player.fullOpen) return;
+  const right = overlay.querySelector('.full-right');
+  if (!right) return;
+  const scrollTop = preserveScroll ? fullPanelScroller(right)?.scrollTop || 0 : 0;
+  right.innerHTML = fullPlayerPanelHtml();
+  const body = right.querySelector('.full-tab-body');
+  if (body && !preserveScroll) body.classList.add('panel-swap');
+  const scroller = fullPanelScroller(right);
+  if (preserveScroll && scroller) scroller.scrollTo({ top: scrollTop, behavior: 'instant' });
+  hydrateArtwork(right);
+  mountFullScrollbar();
+  if (fullPlayerTab() === 'lyrics') {
+    if (center) resetLyricFollow();
+    lastActiveLyric = -2;
+    updateLyricHighlight();
+  }
+}
+
+function settleFullPlayerLyrics() {
+  if (!state.player.fullOpen || fullPlayerTab() !== 'lyrics') return;
+  resetLyricFollow();
+  lastActiveLyric = -2;
+  updateLyricHighlight();
+}
+
+function lyricsHaveContent(lyrics) {
+  if (!lyrics) return false;
+  return Boolean(lyrics.found || lyrics.synced?.length || lyrics.plain);
+}
+
+function fullNoLyrics() {
+  const p = state.player;
+  return (
+    fullPlayerTab() === 'lyrics' && !p.lyricsLoading && Boolean(p.lyrics) && !lyricsHaveContent(p.lyrics)
+  );
+}
+
+function clearNoLyricsCenterTimer() {
+  if (noLyricsCenterTimer) {
+    clearTimeout(noLyricsCenterTimer);
+    noLyricsCenterTimer = null;
+  }
+}
+
+function syncCoverCenteredUi() {
+  const overlay = $('#fullPlayer');
+  if (!overlay) return;
+  overlay.classList.toggle('cover-centered', fullCoverCentered);
+  // Cover-only mode fades the tab pill out with the panel; the artwork is the
+  // way back, so the hidden bar leaves the tab order and accessibility tree.
+  const tabBar = overlay.querySelector('.full-tab-bar');
+  if (tabBar) {
+    tabBar.toggleAttribute('inert', fullCoverCentered);
+    tabBar.setAttribute('aria-hidden', String(fullCoverCentered));
+    tabBar.querySelectorAll('.full-tab').forEach((button) => {
+      button.tabIndex = fullCoverCentered ? -1 : 0;
+    });
+  }
+  const art = overlay.querySelector('.full-art');
+  if (!art) return;
+  const label = fullCoverCentered ? 'Show lyrics panel' : 'Show cover only';
+  art.setAttribute('aria-pressed', String(fullCoverCentered));
+  art.setAttribute('aria-label', label);
+  art.title = label;
+  if (fullCoverCentered) hideFullScrollbar();
+  fitFullPlayerArt();
+}
+
+// The split stage is height-constrained: a wrapped title adds a line or two to
+// the metadata block and would otherwise push the transport and action rows
+// past the grid bottom (the overlay clips overflow). Shrink the cover to keep
+// the whole left column visible, leaving normal short titles at their CSS cap.
+function fitFullPlayerArt() {
+  const overlay = $('#fullPlayer');
+  if (!overlay) return;
+  const left = overlay.querySelector('.full-left');
+  const art = overlay.querySelector('.full-art');
+  if (!left || !art) return;
+  if (fullCoverCentered || overlay.classList.contains('cover-centered')) {
+    art.style.removeProperty('--full-art-fit');
+    return;
+  }
+  const meta = overlay.querySelector('.full-meta');
+  const seek = overlay.querySelector('.full-seek');
+  const controls = overlay.querySelector('.full-controls');
+  const actions = overlay.querySelector('.full-actions');
+  if (!meta || !seek || !controls || !actions) return;
+  const mt = (el) => parseFloat(getComputedStyle(el).marginTop) || 0;
+  const other =
+    meta.offsetHeight + mt(meta) +
+    seek.offsetHeight + mt(seek) +
+    controls.offsetHeight + mt(controls) +
+    actions.offsetHeight + mt(actions);
+  const budget = Math.floor(left.clientHeight - other - 2);
+  const size = Math.max(160, Math.min(460, budget));
+  art.style.setProperty('--full-art-fit', `${size}px`);
+}
+
+function setCoverCentered(centered, { user = false } = {}) {
+  const next = Boolean(centered);
+  const changed = fullCoverCentered !== next;
+  fullCoverCentered = next;
+  coverCenteredByUser = next ? Boolean(user) : false;
+  syncCoverCenteredUi();
+  if (!next && changed && fullPlayerTab() === 'lyrics') {
+    requestAnimationFrame(() => settleFullPlayerLyrics());
+  }
+}
+
+function resetFullCoverState() {
+  clearNoLyricsCenterTimer();
+  fullCoverCentered = false;
+  coverCenteredByUser = false;
+  syncCoverCenteredUi();
+}
+
+// Keep the "No lyrics found" panel readable for a few seconds, then fade the
+// right column out and center the artwork. The delay restarts whenever the
+// Lyrics tab is opened for a resolved track without lyrics.
+function scheduleNoLyricsCenter() {
+  clearNoLyricsCenterTimer();
+  const overlay = $('#fullPlayer');
+  if (!overlay || !state.player.fullOpen || fullCoverCentered) return;
+  if (!fullNoLyrics()) return;
+  noLyricsCenterTimer = setTimeout(() => {
+    noLyricsCenterTimer = null;
+    if (!state.player.fullOpen || fullCoverCentered) return;
+    if (!fullNoLyrics()) return;
+    setCoverCentered(true);
+  }, NO_LYRICS_CENTER_DELAY_MS);
+}
+
+function syncNoLyricsCentered({ restart = false } = {}) {
+  const overlay = $('#fullPlayer');
+  if (!overlay || !state.player.fullOpen) {
+    clearNoLyricsCenterTimer();
+    return;
+  }
+  if (fullCoverCentered) {
+    if (coverCenteredByUser) {
+      clearNoLyricsCenterTimer();
+      return;
+    }
+    // Lyrics can resolve after the auto-center started; restore the split.
+    if (!fullNoLyrics()) setCoverCentered(false);
+    else clearNoLyricsCenterTimer();
+    return;
+  }
+  if (!fullNoLyrics()) {
+    clearNoLyricsCenterTimer();
+    return;
+  }
+  if (restart) clearNoLyricsCenterTimer();
+  if (noLyricsCenterTimer) return;
+  scheduleNoLyricsCenter();
+}
+
+function toggleFullCoverCentered() {
+  if (!state.player.fullOpen) return;
+  if (fullCoverCentered) {
+    clearNoLyricsCenterTimer();
+    setCoverCentered(false);
+    syncNoLyricsCentered({ restart: true });
+    return;
+  }
+  clearNoLyricsCenterTimer();
+  setCoverCentered(true, { user: true });
+}
+
+function setFullPlayerTab(tab) {
+  const next = FULL_PLAYER_TABS.includes(tab) ? tab : 'lyrics';
+  const wasCentered = fullCoverCentered;
+  if (next === fullPlayerTab() && !wasCentered) return;
+  state.player.fullTab = next;
+  clearNoLyricsCenterTimer();
+  fullCoverCentered = false;
+  coverCenteredByUser = false;
+  syncCoverCenteredUi();
+  renderFullPlayerPanel({ center: next === 'lyrics' });
+  patchFullPlayerTabs();
+  syncNoLyricsCentered({ restart: true });
+}
+
+function patchFullVolumeUi() {
+  const overlay = $('#fullPlayer');
+  if (!overlay) return;
+  const wrap = overlay.querySelector('[data-full-volume]');
+  if (!wrap) return;
+  const p = state.player;
+  const open = fullVolumeOpen && p.fullOpen;
+  wrap.classList.toggle('open', open);
+  const button = wrap.querySelector('[data-action="full-volume-toggle"]');
+  if (button) {
+    const key = p.muted || p.volume === 0 ? 'muted' : 'on';
+    if (button.dataset.volIcon !== key) {
+      button.dataset.volIcon = key;
+      button.innerHTML = icon(key === 'muted' ? 'volumeX' : 'volume', 20);
+    }
+    button.title = 'Volume';
+    button.setAttribute('aria-expanded', String(open));
+  }
+  const slider = $('#fullVolume');
+  if (slider) {
+    if (!fullVolumeDragging) slider.value = p.muted ? 0 : p.volume;
+    slider.style.setProperty('--vol', cssPercent((p.muted ? 0 : p.volume) * 100));
+    // A collapsed slider must not take a keyboard tab stop.
+    slider.tabIndex = open ? 0 : -1;
+  }
+}
+
+function setFullVolumeOpen(open) {
+  const next = Boolean(open) && state.player.fullOpen;
+  if (fullVolumeOpen === next) return;
+  fullVolumeOpen = next;
+  if (!next) {
+    fullVolumeDragging = false;
+    const wrap = $('#fullPlayer [data-full-volume]');
+    if (wrap && wrap.contains(document.activeElement)) document.activeElement.blur();
+  }
+  patchFullVolumeUi();
+  if (next) $('#fullVolume')?.focus({ preventScroll: true });
 }
 
 function patchFullPlayerState() {
@@ -1032,13 +2729,13 @@ function patchFullPlayerState() {
   const shuffle = overlay.querySelector('[data-action="toggle-shuffle"]');
   if (shuffle) {
     shuffle.classList.toggle('active', p.shuffle);
-    setButtonIcon(shuffle, 'shuffle', 20, p.shuffle);
+    setButtonIcon(shuffle, 'shuffle', 18, p.shuffle);
   }
   const repeat = overlay.querySelector('[data-action="cycle-repeat"]');
   if (repeat) {
     const activeRepeat = p.repeat !== 'off';
     repeat.classList.toggle('active', activeRepeat);
-    setButtonIcon(repeat, p.repeat === 'one' ? 'repeatOne' : 'repeat', 20, activeRepeat);
+    setButtonIcon(repeat, p.repeat === 'one' ? 'repeatOne' : 'repeat', 18, activeRepeat);
     repeat.title = p.repeat === 'off' ? 'Repeat off' : p.repeat === 'all' ? 'Repeat all' : 'Repeat one';
   }
   const like = overlay.querySelector('[data-action="like-current"]');
@@ -1047,19 +2744,42 @@ function patchFullPlayerState() {
     setHeartIcon(like, liked, 20);
     like.title = liked ? 'Unlike' : 'Like';
   }
-  updateProgress(p.time, p.duration);
+  patchFullVolumeUi();
+  patchSleepUi();
+  updateProgress(p.time, p.duration, p.buffered);
 }
 
 function patchFullPlayerLyrics() {
   const overlay = $('#fullPlayer');
   if (!overlay || !state.player.fullOpen) return;
-  const right = overlay.querySelector('.full-right');
-  if (right) right.innerHTML = fullPlayerLyricsHtml();
+  syncNoLyricsCentered();
+  if (fullPlayerTab() !== 'lyrics') {
+    patchFullPlayerTabs();
+    return;
+  }
+  const body = overlay.querySelector('[data-full-body]');
+  if (!body) {
+    renderFullPlayerPanel({ center: true });
+    return;
+  }
+  body.innerHTML = views.renderLyricsHtml(
+    state.player.lyrics,
+    state.player.lyricsLoading,
+    state.player.time,
+    true,
+    true
+  );
+  hydrateArtwork(body);
+  mountFullScrollbar();
+  lastActiveLyric = -2;
+  updateLyricHighlight();
+  patchFullPlayerTabs();
 }
 
 function patchFullPlayerTrack(track) {
   const overlay = $('#fullPlayer');
   if (!overlay || !track) return;
+  resetFullCoverState();
   const backdrop = overlay.querySelector('.full-backdrop');
   const backdropArt = artPrimary(track, 'player');
   if (backdrop) backdrop.style.setProperty('--full-art', backdropArt ? `url('${imageSrc(backdropArt)}')` : 'none');
@@ -1068,28 +2788,48 @@ function patchFullPlayerTrack(track) {
   setArtwork(overlay.querySelector('.full-art img'), track, 'player');
   const title = overlay.querySelector('.full-meta h1');
   if (title) title.innerHTML = views.titleContent(track);
-  const artist = overlay.querySelector('.full-artist');
-  if (artist) artist.innerHTML = views.artistLinks(track) || esc('Unknown artist');
-  const album = overlay.querySelector('.full-album');
-  if (album) {
-    album.textContent = track.album?.name || '';
-    album.dataset.id = track.album?.id || '';
-    album.classList.toggle('hidden', !track.album?.name);
-  }
+  const byline = overlay.querySelector('.full-byline');
+  if (byline) byline.innerHTML = fullBylineHtml(track);
+  fullBg.setTrack(track);
   patchFullPlayerState();
-  patchFullPlayerLyrics();
+  fitFullPlayerArt();
+  if (fullPlayerTab() === 'lyrics') patchFullPlayerLyrics();
+  else renderFullPlayerPanel({ preserveScroll: true });
 }
 
 function renderFullPlayer() {
   const overlay = $('#fullPlayer');
   if (!overlay) return;
   const open = state.player.fullOpen;
-  overlay.classList.toggle('hidden', !open);
+  const closing = overlay.classList.contains('closing');
+  const wasOpen = !overlay.classList.contains('hidden') && !closing;
   document.body.classList.toggle('full-open', open);
   if (!open) {
     fullPlayerKey = '';
+    fullVolumeOpen = false;
+    fullVolumeDragging = false;
+    resetFullCoverState();
+    hideFullScrollbar();
+    fullBg.setActive(false);
+    if (wasOpen && motionAllowed()) {
+      overlay.classList.add('closing');
+      clearTimeout(fullCloseTimer);
+      fullCloseTimer = window.setTimeout(() => {
+        fullCloseTimer = 0;
+        overlay.classList.remove('closing');
+        overlay.classList.add('hidden');
+      }, motionMs(FULL_EXIT_MS));
+    } else if (!closing) {
+      clearTimeout(fullCloseTimer);
+      fullCloseTimer = 0;
+      overlay.classList.add('hidden');
+    }
     return;
   }
+  clearTimeout(fullCloseTimer);
+  fullCloseTimer = 0;
+  overlay.classList.remove('closing');
+  overlay.classList.remove('hidden');
   const p = state.player;
   const track = p.current;
   if (!track) {
@@ -1098,6 +2838,9 @@ function renderFullPlayer() {
     document.body.classList.remove('full-open');
     state.player.fullOpen = false;
     fullPlayerKey = '';
+    resetFullCoverState();
+    hideFullScrollbar();
+    fullBg.dispose();
     return;
   }
   const hasShell = Boolean(overlay.querySelector('.full-inner'));
@@ -1108,66 +2851,109 @@ function renderFullPlayer() {
     } else {
       patchFullPlayerState();
     }
+    if (!wasOpen) {
+      settleFullPlayerLyrics();
+      syncNoLyricsCentered({ restart: true });
+      fitFullPlayerArt();
+    }
+    fullBg.setActive(true);
     return;
   }
+  const fullSeekPct = p.duration ? Math.min(100, (p.time / p.duration) * 100) : 0;
+  const fullBufferedEnd = Math.max(Number(p.time) || 0, Number(p.buffered) || 0);
+  const fullBufferedPct = p.duration ? Math.max(fullSeekPct, Math.min(100, (fullBufferedEnd / p.duration) * 100)) : 0;
   fullPlayerKey = track.id;
   const backdropArt = artPrimary(track, 'player');
   overlay.innerHTML = `<div class="full-backdrop" style="--full-art:${
     backdropArt ? `url('${esc(imageSrc(backdropArt))}')` : 'none'
   }"></div>
+    <canvas class="full-kawarp" data-kawarp-canvas aria-hidden="true"></canvas>
+    <div class="full-scrim" aria-hidden="true"></div>
     <div class="full-inner">
       <header class="full-head">
         <span class="full-kicker">${icon('wave', 16)} Now playing</span>
         <button class="icon-btn" data-action="close-full" title="Close">${icon('chevronDown', 22)}</button>
       </header>
       <div class="full-grid">
+        ${fullPlayerTabsHtml()}
         <section class="full-left">
-          <div class="full-art" style="background:${placeholderGradient(track.id)}">
-            ${artImg(track, 'player', { loading: 'eager', immediate: true })}
-            <span class="art-fallback">${icon('music', 80)}</span>
-          </div>
-          <div class="full-meta">
-            <h1>${views.titleContent(track)}</h1>
-            <div class="full-artist">${views.artistLinks(track) || esc('Unknown artist')}</div>
-            <button class="full-album ${track.album?.name ? '' : 'hidden'}" data-action="open-album" data-id="${esc(
-    track.album?.id || ''
-  )}">${esc(track.album?.name || '')}</button>
-          </div>
-          <div class="full-controls">
-            <button class="icon-btn ${p.shuffle ? 'active' : ''}" data-action="toggle-shuffle" title="Shuffle">${
-              p.shuffle ? iconFill('shuffle', 20) : icon('shuffle', 20)
-            }</button>
-            <button class="icon-btn big" data-action="previous" title="Previous">${icon('prev', 26)}</button>
-            <button class="play-main big" data-action="toggle-play" title="${p.playing ? 'Pause' : 'Play'}">${iconFill(
-              p.playing ? 'pause' : 'play',
-              28
-            )}</button>
-            <button class="icon-btn big" data-action="next" title="Next">${icon('next', 26)}</button>
-            <button class="icon-btn ${p.repeat !== 'off' ? 'active' : ''}" data-action="cycle-repeat" title="Repeat">${
-              p.repeat !== 'off' ? iconFill(p.repeat === 'one' ? 'repeatOne' : 'repeat', 20) : icon(p.repeat === 'one' ? 'repeatOne' : 'repeat', 20)
-            }</button>
-          </div>
-          <div class="full-seek-row">
-            <span id="fullCurrent">${fmtTime(p.time)}</span>
-            <input id="fullSeek" class="range" type="range" min="0" max="1000" value="${
-              p.duration ? Math.min(1000, (p.time / p.duration) * 1000) : 0
-            }" data-action="full-seek" style="--seek:${p.duration ? Math.min(100, (p.time / p.duration) * 100) : 0}%">
-            <span id="fullDuration">${fmtTime(p.duration)}</span>
-          </div>
-          <div class="full-actions">
-            <button class="icon-btn ${isLiked(track.id) ? 'liked' : ''}" data-action="like-current" title="${
-              isLiked(track.id) ? 'Unlike' : 'Like'
-            }">${isLiked(track.id) ? iconFill('heart', 20) : icon('heart', 20)}</button>
-            <button class="icon-btn" data-action="open-queue" title="Queue">${icon('queue', 20)}</button>
-            <button class="icon-btn" data-action="download-current" title="Download">${icon('download', 20)}</button>
+          <div class="full-stack">
+            <button type="button" class="full-art" data-action="toggle-cover-centered" aria-pressed="false" aria-label="Show cover only" title="Show cover only" style="background:${placeholderGradient(
+              track.id
+            )}">
+              ${artImg(track, 'player', { loading: 'eager', immediate: true })}
+              <span class="art-fallback">${icon('music', 80)}</span>
+            </button>
+            <div class="full-meta">
+              <h1>${views.titleContent(track)}</h1>
+              <div class="full-byline">${fullBylineHtml(track)}</div>
+            </div>
+            <div class="full-seek">
+              <input id="fullSeek" class="range" type="range" min="0" max="1000" value="${
+                p.duration ? Math.min(1000, (p.time / p.duration) * 1000) : 0
+              }" data-action="full-seek" aria-label="Seek" style="--seek:${cssPercent(fullSeekPct)};--buffered:${cssPercent(fullBufferedPct)}">
+              <div class="full-seek-times">
+                <span id="fullCurrent">${fmtTime(p.time)}</span>
+                <span id="fullDuration">${fmtTime(p.duration)}</span>
+              </div>
+            </div>
+            <div class="full-controls">
+              <button class="icon-btn ${p.shuffle ? 'active' : ''}" data-action="toggle-shuffle" title="Shuffle">${
+                p.shuffle ? iconFill('shuffle', 18) : icon('shuffle', 18)
+              }</button>
+              <button class="icon-btn big" data-action="previous" title="Previous">${icon('prev', 24)}</button>
+              <button class="play-main big" data-action="toggle-play" title="${p.playing ? 'Pause' : 'Play'}">${iconFill(
+                p.playing ? 'pause' : 'play',
+                28
+              )}</button>
+              <button class="icon-btn big" data-action="next" title="Next">${icon('next', 24)}</button>
+              <button class="icon-btn ${p.repeat !== 'off' ? 'active' : ''}" data-action="cycle-repeat" title="Repeat">${
+                p.repeat !== 'off'
+                  ? iconFill(p.repeat === 'one' ? 'repeatOne' : 'repeat', 18)
+                  : icon(p.repeat === 'one' ? 'repeatOne' : 'repeat', 18)
+              }</button>
+            </div>
+            <div class="full-actions">
+              <button class="icon-btn ${isLiked(track.id) ? 'liked' : ''}" data-action="like-current" title="${
+                isLiked(track.id) ? 'Unlike' : 'Like'
+              }">${isLiked(track.id) ? iconFill('heart', 20) : icon('heart', 20)}</button>
+              <button class="icon-btn" data-action="download-current" title="Download">${icon('download', 20)}</button>
+              <button class="icon-btn" data-action="add-to-playlist-current" title="Add to playlist" aria-label="Add to playlist">${icon(
+                'playlist_add',
+                20
+              )}</button>
+              <button class="icon-btn sleep-btn" id="fullSleep" data-action="full-sleep" title="Sleep timer">${icon(
+                'moon',
+                20
+              )}</button>
+              <div class="full-volume" data-full-volume>
+                <button class="icon-btn" data-action="full-volume-toggle" title="Volume" aria-label="Volume" aria-expanded="false">${
+                  p.muted || p.volume === 0 ? icon('volumeX', 20) : icon('volume', 20)
+                }</button>
+                <div class="full-volume-slider">
+                  <input id="fullVolume" class="range volume" type="range" min="0" max="1" step="0.01" value="${
+                    p.muted ? 0 : p.volume
+                  }" style="--vol:${cssPercent((p.muted ? 0 : p.volume) * 100)}" aria-label="Volume" tabindex="-1">
+                </div>
+              </div>
+            </div>
           </div>
         </section>
-        <section class="full-right">${fullPlayerLyricsHtml()}</section>
+        <section class="full-right">${fullPlayerPanelHtml()}</section>
       </div>
     </div>`;
+  syncCoverCenteredUi();
   hydrateArtwork(overlay);
+  mountFullScrollbar();
   setArtwork(overlay.querySelector('.full-art img'), track, 'player');
+  fullBg.attach(overlay.querySelector('[data-kawarp-canvas]'));
+  fullBg.setTrack(track);
+  fullBg.setActive(true);
   patchFullPlayerState();
+  if (!wasOpen) {
+    settleFullPlayerLyrics();
+    syncNoLyricsCentered({ restart: true });
+  }
 }
 
 function renderAll({ preserveScroll = false } = {}) {
@@ -1180,9 +2966,13 @@ function renderAll({ preserveScroll = false } = {}) {
 
 async function refreshAccountPlaylists({ force = false, supersede = false } = {}) {
   if (!state.account.signedIn) return;
-  const changed = await loadAccountPlaylists({ force, supersede });
-  if (!changed && !force) return;
+  const before = JSON.stringify(state.accountPlaylists || []);
+  const loaded = await loadAccountPlaylists({ force, supersede });
+  if (!loaded) return;
   renderSidebar();
+  // The same playlists coming back must not repaint Home/Explore again (the
+  // home feed or boot refresh already painted them) and cause a visible flash.
+  if (before === JSON.stringify(state.accountPlaylists || [])) return;
   if (state.route.name === 'home' || state.route.name === 'explore') {
     renderView({ preserveScroll: true });
   }
@@ -1335,6 +3125,15 @@ function syncOpenPlaylistOnFocus() {
   maybeSyncPlaylist(playlist);
 }
 
+// Quick picks rotate when the local calendar day changes (or when Home is
+// explicitly invalidated by clearing history or an account switch). Refetch a
+// stale day only when the user actually returns to the window/Home; no timer or
+// background polling.
+function syncHomePicksOnFocus() {
+  if (document.hidden || state.route.name !== 'home') return;
+  if (homePicksNeedRefresh()) loadHome();
+}
+
 let accountChangePromise = null;
 
 export function afterAccountChange() {
@@ -1348,6 +3147,7 @@ export function afterAccountChange() {
     // Sign-out (and account switch) must not leave renderer-only account state
     // behind, including a track captured by an abandoned add-to-playlist dialog.
     pendingTrackForPlaylist = null;
+    pendingPlaylistTracks = null;
     closeMenu();
     if ($('#modalRoot')?.classList.contains('open')) closeModal(null);
     // Re-read the persisted library so optimistic playlist/edit state from the
@@ -1391,33 +3191,45 @@ export function afterAccountChange() {
 }
 
 async function loadHome(force = false) {
+  if (!force && state.home && homePicksNeedRefresh()) force = true;
   if (state.homeLoading) {
     // A forced refresh can arrive while the boot or previous load is still in
     // flight (for example right after signing in). Dropping it would leave the
     // old feed on screen, so run it as soon as the current load settles.
     if (force) pendingHomeRefresh = true;
-    return;
+    return false;
   }
-  if (state.home && !force) return;
+  if (state.home && !force) return false;
   const token = ++homeLoadToken;
+  const hadHome = Boolean(state.home);
+  const showingHome = Boolean($('#view .home-page'));
   state.homeLoading = true;
   state.homeError = '';
-  renderView();
+  // Day rotations keep an already-painted Home on screen and swap once when
+  // the fresh feed arrives; first loads/retries show the skeleton as before.
+  if (state.route.name === 'home' && !(hadHome && showingHome)) renderView();
   try {
     const data = await api.get('/api/home');
-    if (token !== homeLoadToken) return;
+    if (token !== homeLoadToken) return false;
     state.home = data;
   } catch (error) {
-    if (token !== homeLoadToken) return;
+    if (token !== homeLoadToken) return false;
     state.homeError = error.message || 'Could not load the home feed';
   }
   state.homeLoading = false;
-  if (state.route.name === 'home') renderView();
+  let rendered = false;
+  if (state.route.name === 'home') {
+    // A refresh with cached Home already visible swaps silently instead of
+    // replaying the page-enter/page-swap fade (no flicker on the day change).
+    renderView({ animate: !hadHome });
+    rendered = true;
+  }
   refreshAccountPlaylists({ force }).catch(() => {});
   if (pendingHomeRefresh) {
     pendingHomeRefresh = false;
-    await loadHome(true);
+    if (await loadHome(true)) rendered = true;
   }
+  return rendered;
 }
 
 // Explore is independent of Home: charts and moods are their own browse pages.
@@ -1522,7 +3334,7 @@ async function runSearch(query, { push = true, render = true } = {}) {
   }
   if (render) {
     renderView();
-    $('#view').scrollTop = 0;
+    $('#view')?.scrollTo({ top: 0, behavior: 'instant' });
   }
   try {
     const results = await api.get(`/api/search?q=${encodeURIComponent(value)}`);
@@ -1543,6 +3355,13 @@ function cacheUsageText(cache) {
   return `${fmtBytes(cache.size)} of ${cache.limit < 0 ? 'unlimited' : fmtBytes(cache.limit)}`;
 }
 
+function updateCacheMeter(kind, cache) {
+  const bar = document.querySelector(`[data-cache-meter="${kind}"] i`);
+  if (!bar) return;
+  const percent = cache && cache.limit > 0 ? Math.max(0, Math.min(100, (Number(cache.size) || 0) / cache.limit * 100)) : 0;
+  bar.style.width = `${Math.round(percent * 10) / 10}%`;
+}
+
 async function refreshCacheStats() {
   try {
     const data = await api.get('/api/cache');
@@ -1555,6 +3374,8 @@ async function refreshCacheStats() {
     if (imageUsage) imageUsage.textContent = cacheUsageText(state.cache.image);
     const audioUsage = $('#audioCacheUsage');
     if (audioUsage) audioUsage.textContent = cacheUsageText(state.cache.audio);
+    updateCacheMeter('image', state.cache.image);
+    updateCacheMeter('audio', state.cache.audio);
   } catch {
     const imageUsage = $('#imageCacheUsage');
     if (imageUsage) imageUsage.textContent = 'Unavailable';
@@ -1564,7 +3385,7 @@ async function refreshCacheStats() {
 }
 
 function playArtistPage(mode = 'play') {
-  const tracks = state.page?.tracks || [];
+  const tracks = (state.page?.tracks || []).map((track) => withArtistCatalogReleases(track));
   if (!tracks.length) return;
   if (mode === 'radio') {
     player.startRadio(tracks[0]);
@@ -1574,16 +3395,67 @@ function playArtistPage(mode = 'play') {
   player.playQueue(queue, 0, { type: 'artist', id: state.page.id });
 }
 
+function resetArtistCatalogState() {
+  artistCatalogLoader.abort();
+  artistCatalogToken += 1;
+  artistCatalog = null;
+  artistCatalogLoading = false;
+  artistCatalogError = '';
+  artistFlowId = '';
+}
+
+function loadArtistPageData(id) {
+  if (artistPagePending && artistPagePending.id === id) return artistPagePending.promise;
+  const pending = { id, promise: null };
+  pending.promise = api.get(`/api/artist/${encodeURIComponent(id)}`).then(
+    (data) => {
+      if (artistPagePending === pending) artistPagePending = null;
+      return { data: data || null, error: '' };
+    },
+    (error) => {
+      if (artistPagePending === pending) artistPagePending = null;
+      return { data: null, error: error?.message || 'Could not load this page' };
+    }
+  );
+  artistPagePending = pending;
+  return pending.promise;
+}
+
+function restoreArtistReturnView(id) {
+  const saved = artistReturnState;
+  if (!saved || saved.artistId !== id) return false;
+  artistReturnState = null;
+  const view = $('#view');
+  if (!view) return false;
+  view.scrollTo({ top: saved.scrollTop || 0, behavior: 'instant' });
+  const target = view.querySelector(saved.focusSelector || '[data-action="artist-songs-open"]');
+  target?.focus({ preventScroll: true });
+  return true;
+}
+
 async function loadRoute(route) {
   const token = ++routeLoadToken;
-  const view = $('#view');
+  const isArtistRoute = isArtistRouteName(route.name);
+  const artistRouteId = isArtistRoute ? String(route.params?.id || '').trim() : '';
+  // Same-artist artist <-> artist-songs keeps the shared page object, catalog
+  // state and any in-flight load. Any other route or artist starts clean.
+  if (!artistRouteId) {
+    if (artistFlowId || artistCatalog || artistCatalogLoading || artistCatalogError) {
+      resetArtistCatalogState();
+    }
+    artistReturnState = null;
+  } else if (artistRouteId !== artistFlowId) {
+    resetArtistCatalogState();
+    artistReturnState = null;
+    artistFlowId = artistRouteId;
+  }
   if (pendingArtistAction && (route.name !== 'artist' || route.params.id !== pendingArtistAction.id)) {
     pendingArtistAction = null;
   }
   if (route.name === 'home') {
-    await loadHome();
+    const rendered = await loadHome();
     if (token !== routeLoadToken) return;
-    renderView();
+    if (!rendered) renderView();
     return;
   }
   if (route.name === 'explore') {
@@ -1629,26 +3501,59 @@ async function loadRoute(route) {
     renderView();
     return;
   }
-  if (['album', 'artist', 'playlist'].includes(route.name)) {
+  if (['album', 'artist', 'artist-songs', 'playlist'].includes(route.name)) {
+    const id = String(route.params.id || '');
+    const reuseArtistPage =
+      isArtistRoute && state.page && state.page.kind === 'artist' && state.page.id === id && !state.pageError;
+    if (reuseArtistPage) {
+      state.pageLoading = false;
+      if (isArtistRoute) maybeAutoLoadArtistCatalog();
+      renderView();
+      if (route.name === 'artist') {
+        restoreArtistReturnView(id);
+        if (pendingArtistAction?.id === id) {
+          const mode = pendingArtistAction.mode;
+          pendingArtistAction = null;
+          playArtistPage(mode);
+        }
+      }
+      return;
+    }
     state.pageLoading = true;
     state.pageError = '';
     state.page = null;
     renderView();
     let data = null;
-    try {
-      data = await api.get(`/api/${route.name}/${encodeURIComponent(route.params.id)}`);
-    } catch (error) {
-      if (token !== routeLoadToken) return;
-      state.pageError = error.message || 'Could not load this page';
+    let loadError = '';
+    if (isArtistRoute) {
+      const result = await loadArtistPageData(id);
+      data = result.data;
+      loadError = result.error;
+    } else {
+      try {
+        data = await api.get(`/api/${route.name}/${encodeURIComponent(id)}`);
+      } catch (error) {
+        loadError = error?.message || 'Could not load this page';
+      }
     }
     if (token !== routeLoadToken) return;
+    if (loadError) {
+      state.pageError = loadError;
+      state.pageLoading = false;
+      renderView();
+      return;
+    }
     state.page = data;
     state.pageLoading = false;
+    if (isArtistRoute) maybeAutoLoadArtistCatalog();
     renderView();
-    if (route.name === 'artist' && pendingArtistAction?.id === route.params.id) {
-      const mode = pendingArtistAction.mode;
-      pendingArtistAction = null;
-      playArtistPage(mode);
+    if (route.name === 'artist') {
+      restoreArtistReturnView(id);
+      if (pendingArtistAction?.id === id) {
+        const mode = pendingArtistAction.mode;
+        pendingArtistAction = null;
+        playArtistPage(mode);
+      }
     }
     return;
   }
@@ -1665,12 +3570,13 @@ function navigate(name, params = {}, { push = true, replace = false } = {}) {
   setRoute(route, { push, replace });
   updateNav();
   const view = $('#view');
-  if (view) view.scrollTop = 0;
+  // A route change starts at the top of the new page and must not glide there.
+  if (view) view.scrollTo({ top: 0, behavior: 'instant' });
   loadRoute(route);
 }
 
-function findInPools(id) {
-  const pools = [
+function trackPools() {
+  return [
     state.player.queue,
     state.player.related,
     state.page?.tracks,
@@ -1686,15 +3592,426 @@ function findInPools(id) {
     ...state.library.playlists.map((playlist) => playlist.tracks),
     state.search.results?.songs,
   ];
-  for (const pool of pools) {
+}
+
+function findInPools(id) {
+  for (const pool of trackPools()) {
     const found = (pool || []).find((entry) => entry?.id === id && isPlayable(entry));
     if (found) return found;
   }
   return null;
 }
 
+/* ---------- listening stats: playback context + lazy legacy hydration ---------- */
+
+const STATS_META_LIMIT = 300;
+const STATS_META_TIMEOUT_MS = 6000;
+const statsMetaCache = new Map();
+const statsMetaAttempted = new Set();
+const statsMetaQueue = [];
+let statsMetaBusy = false;
+let statsHydrationTimer = 0;
+let statsViewModel = null;
+let statsAccentToken = 0;
+const statsTrackAccentState = new WeakMap();
+const statsArtistAccentState = new WeakMap();
+
+function currentStatsModel() {
+  const library = state.library || {};
+  return listeningStatsModel({
+    history: Array.isArray(library.history) ? library.history : [],
+    stats: state.stats || {},
+    range: listeningStatsRange,
+    source: listeningStatsSource,
+    now: Date.now(),
+    nowPlaying: state.player?.current || null,
+  });
+}
+
+function statsOfflineCover(id) {
+  const key = String(id || '').trim();
+  if (!key) return '';
+  const entry = (state.downloads || []).find(
+    (item) => item && item.id === key && item.status === 'completed' && item.exists !== false
+  );
+  return String(entry?.cover || '').trim();
+}
+
+// Downloaded tracks keep their offline cover ahead of any remote thumbnail.
+function withStatsOfflineCover(track) {
+  const cover = statsOfflineCover(track?.id);
+  return cover ? { ...track, displayThumb: cover } : track;
+}
+
+function statsOnPage() {
+  return state.route.name === 'settings' && settingsPageId(state.route) === 'stats';
+}
+
+function statsViewRoot() {
+  return statsOnPage() ? $('#view .stats-page') : null;
+}
+
+function statsArtistFallbackMap(model) {
+  const map = new Map();
+  for (const artist of [...model.topArtists, ...model.discoveries.items]) {
+    const id = String(artist?.artistId || '').trim();
+    if (id && artist.fallbackThumb && !map.has(id)) map.set(id, String(artist.fallbackThumb));
+  }
+  return map;
+}
+
+function applyStatsAvatarArt(avatar, thumb) {
+  if (!avatar?.isConnected || avatar.querySelector('img.art')) return;
+  const value = String(thumb || '').trim();
+  if (!value) return;
+  avatar.insertAdjacentHTML('afterbegin', artImg({ thumb: value }, 'list'));
+  avatar.classList.add('has-art');
+  hydrateArtwork(avatar);
+}
+
+function statsArtistModelMap(model) {
+  const map = new Map();
+  for (const artist of [...model.topArtists, ...model.discoveries.items]) {
+    const id = String(artist?.artistId || '').trim();
+    const name = String(artist?.name || '').trim();
+    if (id && !map.has(id)) map.set(id, artist);
+    if (name && !map.has(`name:${name}`)) map.set(`name:${name}`, artist);
+  }
+  return map;
+}
+
+function statsTrackAccentUrl(row) {
+  return String(row?.dataset?.thumb || '').trim();
+}
+
+function statsArtistAccentUrl(row, artistModels) {
+  const id = String(row?.dataset?.id || '').trim();
+  const name = String(row?.dataset?.name || '').trim();
+  // The avatar's own raw candidate is the artwork currently displayed.
+  const shown = String(row?.querySelector('.stats-avatar img.art')?.dataset?.artOriginal || '').trim();
+  if (shown) return shown;
+  const artist = (id && artistModels?.get(id)) || (name && artistModels?.get(`name:${name}`)) || null;
+  const persisted = String(artist?.thumb || '').trim();
+  if (persisted) return persisted;
+  if (id) {
+    const cached = String(artistThumb(id) || '').trim();
+    if (cached) return cached;
+    // A known artist id without artwork yet waits for ensureArtistThumb to
+    // resolve and patch the avatar through applyStatsArtistArt.
+    return '';
+  }
+  return String(artist?.fallbackThumb || '').trim();
+}
+
+function statsAccentStillCurrent(row, token, stateMap, state, rowId) {
+  if (token !== statsAccentToken) return false;
+  if (String(row.dataset.id || '') !== rowId) return false;
+  if (!row.isConnected) return false;
+  const root = statsViewRoot();
+  if (!root || !root.contains(row)) return false;
+  return stateMap.get(row) === state;
+}
+
+function sampleStatsTrackAccent(row, url, token) {
+  const target = String(url || '').trim();
+  if (!row || !target) return;
+  const previous = statsTrackAccentState.get(row);
+  if (previous && previous.url === target && previous.token === token) return;
+  const state = { url: target, token, applied: Boolean(previous?.applied) };
+  statsTrackAccentState.set(row, state);
+  const rowId = String(row.dataset.id || '');
+  accentFromImage(target)
+    .then((accent) => {
+      if (!statsAccentStillCurrent(row, token, statsTrackAccentState, state, rowId)) return;
+      if (!accent) {
+        if (!state.applied) return;
+        row.style.removeProperty('--row-accent');
+        row.style.removeProperty('--row-accent-rgb');
+        state.applied = false;
+        return;
+      }
+      const result = safeTrackAccent(accent);
+      row.style.setProperty('--row-accent', result.hex);
+      row.style.setProperty('--row-accent-rgb', result.rgb);
+      state.applied = true;
+    })
+    .catch(() => {});
+}
+
+function sampleStatsArtistAccent(row, url, token) {
+  const target = String(url || '').trim();
+  if (!row || !target) return;
+  const previous = statsArtistAccentState.get(row);
+  if (previous && previous.url === target && previous.token === token) return;
+  const state = { url: target, token, applied: Boolean(previous?.applied) };
+  statsArtistAccentState.set(row, state);
+  const rowId = String(row.dataset.id || '');
+  const name = String(row.dataset.name || '');
+  accentFromImage(target)
+    .then((accent) => {
+      if (!statsAccentStillCurrent(row, token, statsArtistAccentState, state, rowId)) return;
+      if (!accent) {
+        if (!state.applied) return;
+        row.style.removeProperty('--row-hue');
+        row.style.removeProperty('--row-accent');
+        row.style.removeProperty('--row-accent-rgb');
+        state.applied = false;
+        return;
+      }
+      const result = safeArtistAccent(accent, name);
+      row.style.setProperty('--row-hue', String(result.hue));
+      row.style.setProperty('--row-accent', result.hex);
+      row.style.setProperty('--row-accent-rgb', result.rgb);
+      state.applied = true;
+    })
+    .catch(() => {});
+}
+
+function applyStatsArtistArt(artistId, thumb) {
+  const root = statsViewRoot();
+  if (!root || !thumb) return;
+  root.querySelectorAll('.stats-avatar[data-artist-id]').forEach((avatar) => {
+    if (avatar.dataset.artistId === artistId) applyStatsAvatarArt(avatar, thumb);
+  });
+  const token = statsAccentToken;
+  root.querySelectorAll('.stats-artist-item').forEach((row) => {
+    if (row.dataset.id === artistId) sampleStatsArtistAccent(row, thumb, token);
+  });
+}
+
+function statsMetaFromResponse(data) {
+  if (!data || typeof data !== 'object') return null;
+  const meta = sanitizeHistoryTrack(data);
+  if (!meta.thumb && !meta.artist && !meta.title) return null;
+  return {
+    title: meta.title,
+    artist: meta.artist,
+    artists: meta.artists,
+    album: meta.album,
+    thumb: meta.thumb,
+    duration: meta.duration,
+    explicit: meta.explicit,
+  };
+}
+
+function statsMergeAlbumMeta(current, incoming) {
+  if (!incoming || typeof incoming !== 'object') return current;
+  const base =
+    current && typeof current === 'object'
+      ? { ...current }
+      : current
+        ? { id: '', name: String(current) }
+        : null;
+  if (!base) return { ...incoming };
+  if (!base.id && incoming.id) base.id = incoming.id;
+  if (!base.name && incoming.name) base.name = incoming.name;
+  if (!base.thumb && incoming.thumb) base.thumb = incoming.thumb;
+  if (!base.artist && incoming.artist) base.artist = incoming.artist;
+  return base;
+}
+
+function statsMergeArtistMeta(current, incoming) {
+  if (!Array.isArray(incoming) || !incoming.length) return current;
+  const list = Array.isArray(current) ? current.map((entry) => ({ ...entry })) : [];
+  for (const meta of incoming) {
+    if (!meta || (!meta.name && !meta.id)) continue;
+    const nameKey = String(meta.name || '').toLowerCase();
+    const existing =
+      (nameKey && list.find((entry) => String(entry?.name || '').toLowerCase() === nameKey)) ||
+      (meta.id ? list.find((entry) => entry?.id === meta.id) : null);
+    if (!existing) {
+      if (list.length < 8) list.push({ name: meta.name || '', id: meta.id || '', thumb: meta.thumb || '' });
+      continue;
+    }
+    if (!existing.name && meta.name) existing.name = meta.name;
+    if (!existing.id && meta.id) existing.id = meta.id;
+    if (!existing.thumb && meta.thumb) existing.thumb = meta.thumb;
+  }
+  return list;
+}
+
+function statsMetaPatchEntry(entry, meta) {
+  if (!entry || typeof entry !== 'object' || !meta) return;
+  const patch = {};
+  if (!entry.thumb && meta.thumb) patch.thumb = meta.thumb;
+  if (!entry.title && meta.title) patch.title = meta.title;
+  if (!entry.artist && meta.artist) patch.artist = meta.artist;
+  if (Array.isArray(meta.artists) && meta.artists.length) {
+    const merged = statsMergeArtistMeta(entry.artists, meta.artists);
+    if (JSON.stringify(merged) !== JSON.stringify(entry.artists || [])) patch.artists = merged;
+  }
+  if (meta.album) {
+    const merged = statsMergeAlbumMeta(entry.album, meta.album);
+    if (JSON.stringify(merged) !== JSON.stringify(entry.album ?? null)) patch.album = merged;
+  }
+  if (!entry.duration && meta.duration) patch.duration = meta.duration;
+  if (entry.explicit !== true && meta.explicit === true) patch.explicit = true;
+  if (!Object.keys(patch).length) return;
+  // Update only in-memory history; lazy hydration never writes the library file.
+  Object.assign(entry, sanitizeHistoryTrack({ ...entry, ...patch }));
+}
+
+function applyStatsTrackMeta(id, meta) {
+  if (!meta) return;
+  const history = Array.isArray(state.library?.history) ? state.library.history : [];
+  for (const entry of history) {
+    if (entry && entry.id === id) statsMetaPatchEntry(entry, meta);
+  }
+  const root = statsViewRoot();
+  if (!root) return;
+  const albumId = String(meta.album?.id || '').trim();
+  if (albumId) {
+    root.querySelectorAll('.album-link').forEach((link) => {
+      if (link.dataset.trackId === id && !link.dataset.id) link.dataset.id = albumId;
+    });
+    root.querySelectorAll('.stats-album-card').forEach((card) => {
+      if (card.dataset.trackId === id && !card.dataset.id) card.dataset.id = albumId;
+    });
+  }
+  const thumb = String(meta.thumb || '').trim();
+  const cover = statsOfflineCover(id);
+  if (!thumb && !cover) return;
+  const artItem = { id, thumb, displayThumb: cover };
+  const patchArt = (container, tier) => {
+    if (!container || container.querySelector('img.art')) return;
+    const html = artImg(artItem, tier);
+    if (!html) return;
+    container.insertAdjacentHTML('afterbegin', html);
+    hydrateArtwork(container);
+  };
+  root.querySelectorAll('.stats-track-item, .stats-repeat-item').forEach((row) => {
+    if (row.dataset.id !== id) return;
+    if (!row.dataset.thumb && thumb) row.dataset.thumb = thumb;
+    patchArt(row.querySelector('.stats-art, .stats-repeat-art'), 'list');
+    if (row.classList.contains('stats-track-item') && row.dataset.thumb) {
+      sampleStatsTrackAccent(row, row.dataset.thumb, statsAccentToken);
+    }
+  });
+  root.querySelectorAll('.stats-album-card').forEach((card) => {
+    if (card.dataset.trackId !== id) return;
+    patchArt(card.querySelector('.stats-album-art'), 'card');
+  });
+}
+
+function rememberStatsMeta(id, meta) {
+  statsMetaCache.delete(id);
+  statsMetaCache.set(id, meta);
+  while (statsMetaCache.size > STATS_META_LIMIT) {
+    const oldest = statsMetaCache.keys().next().value;
+    if (oldest === undefined) break;
+    statsMetaCache.delete(oldest);
+  }
+}
+
+function pumpStatsMetaQueue() {
+  if (statsMetaBusy || !statsMetaQueue.length) return;
+  const id = statsMetaQueue.shift();
+  statsMetaBusy = true;
+  const request = api.get(`/api/track/${encodeURIComponent(id)}`);
+  const timeout = new Promise((resolve) => setTimeout(() => resolve(null), STATS_META_TIMEOUT_MS));
+  Promise.race([request, timeout])
+    .then((data) => {
+      const meta = statsMetaFromResponse(data);
+      if (!meta) return;
+      rememberStatsMeta(id, meta);
+      applyStatsTrackMeta(id, meta);
+    })
+    .catch(() => {})
+    .finally(() => {
+      setTimeout(() => {
+        statsMetaBusy = false;
+        pumpStatsMetaQueue();
+      }, 100);
+    });
+}
+
+function queueStatsTrackMeta(id) {
+  if (!isTrackId(id)) return;
+  if (statsMetaCache.has(id)) {
+    applyStatsTrackMeta(id, statsMetaCache.get(id));
+    return;
+  }
+  if (statsMetaAttempted.has(id)) return;
+  statsMetaAttempted.add(id);
+  while (statsMetaAttempted.size > STATS_META_LIMIT) {
+    const oldest = statsMetaAttempted.values().next().value;
+    if (oldest === undefined) break;
+    statsMetaAttempted.delete(oldest);
+  }
+  statsMetaQueue.push(id);
+  pumpStatsMetaQueue();
+}
+
+function hydrateStatsPage() {
+  statsAccentToken += 1;
+  const token = statsAccentToken;
+  const root = statsViewRoot();
+  if (!root) return;
+  const model = currentStatsModel();
+  const fallbacks = statsArtistFallbackMap(model);
+  const seenArtists = new Set();
+  root.querySelectorAll('.stats-avatar[data-artist-id]').forEach((avatar) => {
+    const id = String(avatar.dataset.artistId || '').trim();
+    if (!id || seenArtists.has(id) || avatar.querySelector('img.art')) return;
+    seenArtists.add(id);
+    ensureArtistThumb(id)
+      .then((thumb) => {
+        if (thumb) {
+          applyStatsArtistArt(id, thumb);
+          return;
+        }
+        const fallback = fallbacks.get(id);
+        if (fallback) applyStatsArtistArt(id, fallback);
+      })
+      .catch(() => {});
+  });
+  const trackIds = [];
+  const addTrack = (track) => {
+    const id = String(track?.id || '');
+    if (!isTrackId(id) || String(track?.thumb || '').trim()) return;
+    if (!trackIds.includes(id)) trackIds.push(id);
+  };
+  for (const row of model.topTracks) addTrack(row.track);
+  for (const row of model.month.onRepeat) addTrack(row.track);
+  for (const album of model.month.topAlbums) {
+    if (!String(album.thumb || '').trim() && !String(album.track?.thumb || '').trim()) {
+      addTrack(album.track);
+    }
+  }
+  for (const id of trackIds) queueStatsTrackMeta(id);
+  root.querySelectorAll('.stats-track-item').forEach((row) => {
+    const url = statsTrackAccentUrl(row);
+    if (url) sampleStatsTrackAccent(row, url, token);
+  });
+  const artistModels = statsArtistModelMap(model);
+  root.querySelectorAll('.stats-artist-item').forEach((row) => {
+    const url = statsArtistAccentUrl(row, artistModels);
+    if (url) sampleStatsArtistAccent(row, url, token);
+  });
+}
+
+function scheduleStatsHydration() {
+  clearTimeout(statsHydrationTimer);
+  statsHydrationTimer = setTimeout(() => {
+    statsHydrationTimer = 0;
+    hydrateStatsPage();
+  }, 220);
+}
+
 function resolveQueue(key) {
   if (!key) return [];
+  if (key === 'stats-top-tracks') {
+    return (statsViewModel || currentStatsModel())
+      .topTracks.map((entry) => entry.track)
+      .filter(isPlayable)
+      .map(withStatsOfflineCover);
+  }
+  if (key === 'stats-repeat') {
+    return (statsViewModel || currentStatsModel())
+      .month.onRepeat.map((entry) => entry.track)
+      .filter(isPlayable)
+      .map(withStatsOfflineCover);
+  }
   if (key === 'home-quick') return (state.home?.quickPicks || []).filter(isPlayable);
   if (key === 'jump-back') return (state.home?.jumpBack || []).filter(isPlayable);
   if (key.startsWith('home-shelf-')) {
@@ -1709,7 +4026,12 @@ function resolveQueue(key) {
     const index = Number(key.slice('mood-shelf-'.length));
     return (state.explore.mood?.shelves?.[index]?.items || []).filter(isPlayable);
   }
-  if (key === 'page') return (state.page?.tracks || []).filter(isPlayable);
+  if (key === 'page') {
+    return (state.page?.tracks || []).filter(isPlayable).map((track) => withArtistCatalogReleases(track));
+  }
+  if (key === 'artist-songs') {
+    return views.sortArtistCatalogSongs(artistCatalog?.songs || []);
+  }
   if (key.startsWith('local:')) {
     const playlist = state.library.playlists.find((entry) => entry.id === key.slice(6));
     return (playlist?.tracks || []).filter(isPlayable);
@@ -1734,6 +4056,56 @@ function resolveQueue(key) {
   return [];
 }
 
+// Releases a track appears on, in model order, keeping one entry per release.
+function releaseListForTrack(track) {
+  const releases = [];
+  const seen = new Set();
+  const add = (release) => {
+    if (!release || typeof release !== 'object') return;
+    const id = typeof release.id === 'string' ? release.id.trim() : '';
+    const title = typeof release.title === 'string' ? release.title : '';
+    if (!id && !title.trim()) return;
+    const key = id ? `id:${id}` : `title:${title.trim()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const rawYear = release.year;
+    releases.push({
+      id,
+      title,
+      typeLabel: typeof release.typeLabel === 'string' ? release.typeLabel : '',
+      year: typeof rawYear === 'string' ? rawYear : rawYear == null ? '' : String(rawYear),
+    });
+  };
+  const source = Array.isArray(track?.releases) ? track.releases : [];
+  for (const release of source) add(release);
+  if (!releases.length && Array.isArray(track?.releaseIds)) {
+    for (const value of track.releaseIds) {
+      if (typeof value !== 'string' || !value.trim()) continue;
+      add({ id: value.trim() });
+    }
+  }
+  return releases;
+}
+
+// Artist catalog songs carry every release a merged song appears on. Rows and
+// queues only hold the page track, so copy the release relationships onto a
+// fresh track object without mutating either side.
+function withArtistCatalogReleases(track) {
+  if (!track?.id || releaseListForTrack(track).length) return track;
+  const songs = Array.isArray(artistCatalog?.songs) ? artistCatalog.songs : [];
+  const song = songs.find((entry) => entry?.id === track.id);
+  if (!song) return track;
+  const releases = releaseListForTrack(song);
+  if (!releases.length) return track;
+  const releaseIds = releases.map((release) => release.id).filter(Boolean);
+  return {
+    ...track,
+    album: track.album || song.album || null,
+    releases,
+    releaseIds,
+  };
+}
+
 function trackFromCard(el) {
   return {
     id: el.dataset.id,
@@ -1749,35 +4121,62 @@ function trackFromCard(el) {
 }
 
 function trackFromRow(el) {
+  const row = el.closest?.('.track-row') || el;
   const title =
-    el.dataset.title ||
-    el.querySelector('.track-title .title-text')?.textContent?.trim() ||
+    row.dataset.title ||
+    row.querySelector('.track-title .title-text')?.textContent?.trim() ||
     'Unknown';
-  const artist = el.dataset.artist || el.querySelector('.track-sub')?.textContent?.trim() || '';
-  const albumText = el.dataset.album || el.querySelector('.track-album')?.textContent?.trim() || '';
-  const durationText = el.querySelector('.track-duration')?.textContent?.trim() || '';
+  const artist = row.dataset.artist || row.querySelector('.track-sub')?.textContent?.trim() || '';
+  const albumText = row.dataset.album || row.querySelector('.track-album')?.textContent?.trim() || '';
+  const durationText = row.querySelector('.track-duration')?.textContent?.trim() || '';
   const parts = durationText.split(':').map(Number);
-  const duration = Number(el.dataset.duration) || (parts.length === 2 ? parts[0] * 60 + parts[1] : 0);
-  return {
-    id: el.dataset.id,
+  const duration = Number(row.dataset.duration) || (parts.length === 2 ? parts[0] * 60 + parts[1] : 0);
+  return withArtistCatalogReleases({
+    id: row.dataset.id,
     title,
     artist,
-    artists: el.dataset.artistid ? [{ name: artist, id: el.dataset.artistid }] : artist ? [{ name: artist, id: '' }] : [],
-    album: albumText ? { id: el.dataset.albumid || '', name: albumText } : null,
+    artists: row.dataset.artistid ? [{ name: artist, id: row.dataset.artistid }] : artist ? [{ name: artist, id: '' }] : [],
+    album: albumText ? { id: row.dataset.albumid || '', name: albumText } : null,
     duration,
-    thumb: el.dataset.thumb || el.querySelector('img')?.src || '',
+    thumb: row.dataset.thumb || row.querySelector('img')?.src || '',
     type: 'song',
-    explicit: el.dataset.explicit === '1',
-  };
+    explicit: row.dataset.explicit === '1',
+  });
 }
 
 function trackForAction(el) {
-  const id = el.dataset.id;
-  const context = el.dataset.context;
-  const index = Number(el.dataset.index);
+  // Row buttons like the heart carry only the track id; borrow the row's
+  // context and index so catalog rows resolve the full merged song.
+  const row = el.closest?.('.track-row') || el;
+  const id = el.dataset.id || row.dataset.id;
+  const context = el.dataset.context || row.dataset.context;
+  const index = Number(el.dataset.index ?? row.dataset.index);
   const queue = resolveQueue(context);
-  if (queue.length && Number.isFinite(index) && queue[index]?.id === id) return queue[index];
-  return findInPools(id) || trackFromCard(el) || trackFromRow(el);
+  if (queue.length && Number.isFinite(index) && queue[index]?.id === id) {
+    return withArtistCatalogReleases(queue[index]);
+  }
+  return withArtistCatalogReleases(findInPools(id) || trackFromCard(el) || trackFromRow(row));
+}
+
+// Album pages show the artist's profile art on their artist card. The artist
+// page response is already cached by state.ensureArtistThumb (shared with the
+// Listening stats avatars and Discord presence), so opening an album only asks
+// once per artist and leaves the centered user icon as the fallback on a miss.
+function hydrateAlbumArtistArt() {
+  if (state.route.name !== 'album') return;
+  const avatar = $('#view .artist-chip-art[data-artist-id]');
+  if (!avatar) return;
+  const id = String(avatar.dataset.artistId || '').trim();
+  if (!id || avatar.querySelector('img.art')) return;
+  ensureArtistThumb(id)
+    .then((thumb) => {
+      if (!thumb || state.route.name !== 'album') return;
+      const target = $('#view .artist-chip-art[data-artist-id]');
+      if (!target || target.dataset.artistId !== id || target.querySelector('img.art')) return;
+      target.insertAdjacentHTML('afterbegin', artImg({ thumb }, 'list'));
+      hydrateArtwork(target);
+    })
+    .catch(() => {});
 }
 
 function artistLookupKey(value) {
@@ -1838,6 +4237,44 @@ async function openArtist(name, id = '') {
   navigate('search', { q: label });
 }
 
+// Track metadata in local pools can carry an album id that an older history
+// entry lacked. Only trust a pool entry for the same track id, and keep the
+// album name aligned when both sides provide one.
+function albumIdForTrack(trackId, albumName = '') {
+  const id = String(trackId || '').trim();
+  if (!id) return '';
+  const wanted = artistLookupKey(albumName);
+  for (const pool of trackPools()) {
+    for (const entry of pool || []) {
+      if (!entry || entry.id !== id) continue;
+      const album = entry.album && typeof entry.album === 'object' ? entry.album : null;
+      if (!album?.id) continue;
+      if (wanted && album.name && artistLookupKey(album.name) !== wanted) continue;
+      return album.id;
+    }
+  }
+  return '';
+}
+
+// Albums without a browse id (older history entries) try a richer local copy
+// of the same track first, then fall back to a combined search.
+function openAlbum(name, id = '', artist = '', trackId = '') {
+  if (state.player.fullOpen) player.toggleFullPlayer(false);
+  const albumId = String(id || '').trim() || albumIdForTrack(trackId, name);
+  if (albumId) {
+    navigate('album', { id: albumId });
+    return;
+  }
+  const label = String(name || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!label) return;
+  const artistLabel = String(artist || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  navigate('search', { q: `${artistLabel} ${label}`.trim() });
+}
+
 function playFromCard(el) {
   const id = el.dataset.id;
   const type = el.dataset.type;
@@ -1861,6 +4298,8 @@ function playFromCard(el) {
 
 function openTrackMenu(track, el, context, index) {
   if (!track?.id) return;
+  track = withArtistCatalogReleases(track);
+  const releases = releaseListForTrack(track);
   const liked = isLiked(track.id);
   const playlistId = String(context || '').startsWith('local:') ? String(context).slice(6) : '';
   const playlist = playlistId ? state.library.playlists.find((entry) => entry.id === playlistId) : null;
@@ -1901,6 +4340,25 @@ function openTrackMenu(track, el, context, index) {
       Number.isFinite(index) &&
       (playlist ? playlistReorderState(playlist) : livePageReorderState(reorderTarget)).enabled
   );
+  const appearsOnHtml =
+    releases.length > 1
+      ? `<div class="menu-sep"></div>
+    <div class="menu-label" role="presentation">Appears on</div>
+    ${releases
+      .map(
+        (release) =>
+          `<button type="button" data-menu="release" data-id="${esc(release.id || '')}" data-name="${esc(
+            release.title || ''
+          )}" data-artist="${esc(track.album?.artist || track.artist || '')}">${esc(
+            release.title || release.id
+          )}</button>`
+      )
+      .join('')}`
+      : '';
+  const downloaded = (state.downloads || []).some(
+    (entry) =>
+      entry.id === track.id && entry.status === 'completed' && entry.exists !== false
+  );
   const html = `
     <button data-menu="play">${icon('play', 16)} Play now</button>
     <button data-menu="next">${icon('next', 16)} Play next</button>
@@ -1909,8 +4367,12 @@ function openTrackMenu(track, el, context, index) {
     <button data-menu="like">${liked ? iconFill('heart', 16) : icon('heart', 16)} ${
       liked ? 'Remove from liked songs' : 'Like this song'
     }</button>
-    <button data-menu="playlist">${icon('plus', 16)} Add to playlist…</button>
-    <button data-menu="download">${icon('download', 16)} Download</button>
+    <button data-menu="playlist">${icon('playlist_add', 16)} Add to playlist…</button>
+    <button data-menu="download">${
+      downloaded
+        ? `${icon('trash', 16)} Remove from download`
+        : `${icon('download', 16)} Download`
+    }</button>
     ${canRemove ? `<button data-menu="remove-from-playlist">${icon('trash', 16)} Remove from this playlist</button>` : ''}
     ${
       canReorder
@@ -1927,6 +4389,7 @@ function openTrackMenu(track, el, context, index) {
     <div class="menu-sep"></div>
     <button data-menu="artist">${icon('user', 16)} Go to artist</button>
     <button data-menu="album">${icon('disc', 16)} Go to album</button>
+    ${appearsOnHtml}
     <button data-menu="copy">${icon('link', 16)} Copy link</button>`;
   openMenu(html, { kind: 'track', track, context, index }, el);
 }
@@ -2189,9 +4652,14 @@ function renumberTrackRows(list) {
     const menu = row.querySelector('[data-action="track-menu"]');
     if (menu) menu.dataset.index = String(index);
     const num = row.querySelector('.track-num-text');
-    if (num && !num.querySelector('.eq-bars')) num.textContent = String(index + 1).padStart(2, '0');
+    const label = String(index + 1).padStart(2, '0');
+    if (num && !num.querySelector('.eq-bars')) {
+      const indexEl = num.querySelector('.track-num-index');
+      if (indexEl) indexEl.textContent = label;
+      else num.innerHTML = `<span class="track-num-index">${label}</span>`;
+    }
     const cell = row.querySelector('.track-num');
-    if (cell) cell.dataset.num = String(index + 1).padStart(2, '0');
+    if (cell) cell.dataset.num = label;
   });
 }
 
@@ -2383,8 +4851,33 @@ function openRemotePlaylistMenu(page, anchor) {
   );
 }
 
+// Exit animations keep the painted node for one short beat after the logical
+// state changes: `open` is removed at once (menuState, hit-testing and every
+// probe see a closed menu), while `.closing` keeps it on screen for the fade.
+// The watermarks match the CSS exit animations (260 ms menu, 280 ms modal) plus
+// a frame of slack.
+const MENU_EXIT_MS = 280;
+const MODAL_EXIT_MS = 300;
+let menuCloseTimer = 0;
+let modalCloseTimer = 0;
+let modalGeneration = 0;
+
+// With animations off there is nothing to paint, so keep the node for zero
+// frames. `body.no-animations` (settings.animations === false) is the only
+// switch; the OS reduced-motion preference never overrides it.
+function motionAllowed() {
+  return !document.body.classList.contains('no-animations');
+}
+
 function openMenu(html, context, anchor) {
   const root = $('#menuRoot');
+  if (!root) return;
+  clearTimeout(menuCloseTimer);
+  menuCloseTimer = 0;
+  root.classList.remove('closing');
+  document
+    .querySelectorAll('[data-action="stats-menu-toggle"][aria-expanded="true"]')
+    .forEach((button) => button.setAttribute('aria-expanded', 'false'));
   menuState = context;
   root.innerHTML = `<div class="context-menu">${html}</div>`;
   const menu = root.querySelector('.context-menu');
@@ -2402,13 +4895,47 @@ function openMenu(html, context, anchor) {
 function closeMenu() {
   const root = $('#menuRoot');
   if (!root) return;
-  root.classList.remove('open');
-  root.innerHTML = '';
+  document
+    .querySelectorAll('[data-action="stats-menu-toggle"][aria-expanded="true"]')
+    .forEach((button) => button.setAttribute('aria-expanded', 'false'));
   menuState = null;
+  clearTimeout(menuCloseTimer);
+  menuCloseTimer = 0;
+  if (!root.classList.contains('open')) {
+    root.classList.remove('closing');
+    root.innerHTML = '';
+    return;
+  }
+  root.classList.remove('open');
+  if (!motionAllowed()) {
+    root.classList.remove('closing');
+    root.innerHTML = '';
+    return;
+  }
+  root.classList.add('closing');
+  menuCloseTimer = setTimeout(() => {
+    menuCloseTimer = 0;
+    root.classList.remove('closing');
+    root.innerHTML = '';
+  }, motionMs(MENU_EXIT_MS));
+}
+
+// Scroll events do not bubble, so the document listener uses capture to see
+// scrolls from any descendant scroller (#view, panels, context menus). A scroll
+// inside the menu itself must keep the menu open.
+function closeMenuOnPageScroll(event) {
+  const root = $('#menuRoot');
+  if (!root || !root.classList.contains('open')) return;
+  if (event.target instanceof Node && root.contains(event.target)) return;
+  closeMenu();
 }
 
 function openModal(html, { wide = false, className = '' } = {}) {
   const root = $('#modalRoot');
+  clearTimeout(modalCloseTimer);
+  modalCloseTimer = 0;
+  modalGeneration += 1;
+  root.classList.remove('closing');
   const extra = className ? ` ${esc(className)}` : '';
   root.innerHTML = `<div class="modal-backdrop"><div class="modal ${wide ? 'wide' : ''}${extra}" role="dialog" aria-modal="true">${html}</div></div>`;
   root.classList.add('open');
@@ -2417,12 +4944,37 @@ function openModal(html, { wide = false, className = '' } = {}) {
 
 function closeModal(result = null) {
   const root = $('#modalRoot');
-  root.classList.remove('open');
-  root.innerHTML = '';
+  if (!root) return;
+  const generation = ++modalGeneration;
+  const wasOpen = root.classList.contains('open') && Boolean(root.querySelector('.modal'));
+  clearTimeout(modalCloseTimer);
+  modalCloseTimer = 0;
+  if (wasOpen) {
+    root.classList.remove('open');
+    if (!motionAllowed()) {
+      root.classList.remove('closing');
+      root.innerHTML = '';
+    } else {
+      root.classList.add('closing');
+      modalCloseTimer = setTimeout(() => {
+        modalCloseTimer = 0;
+        // A new modal opened while the old one faded keeps its own content.
+        if (generation !== modalGeneration) return;
+        root.classList.remove('closing');
+        root.innerHTML = '';
+      }, motionMs(MODAL_EXIT_MS));
+    }
+  } else {
+    root.classList.remove('open', 'closing');
+    root.innerHTML = '';
+  }
   // A cancelled "Add to playlist" flow must not seed the next playlist. The
   // "New playlist" handoff captures the track before closing and passes it
   // back into newPlaylistModal().
   pendingTrackForPlaylist = null;
+  pendingPlaylistTracks = null;
+  // Resolve after the exit is arranged, so a caller that opens the next modal
+  // in its continuation supersedes the fade instead of inheriting it.
   if (modalResolve) {
     const resolve = modalResolve;
     modalResolve = null;
@@ -2459,9 +5011,26 @@ function sleepStopsAt(minutes) {
   return `STOPS AT ${hours}:${String(at.getMinutes()).padStart(2, '0')} ${suffix}`;
 }
 
+function sleepModalDefaults() {
+  const settings = state.settings || {};
+  const fade = Number(settings.sleepDefaultFadeSeconds);
+  return {
+    action: ['pause', 'sleep', 'shutdown'].includes(settings.sleepDefaultAction)
+      ? settings.sleepDefaultAction
+      : 'pause',
+    waitForTrackEnd: settings.sleepDefaultWaitTrackEnd !== false,
+    fadeOutSeconds: Number.isFinite(fade) ? Math.min(20, Math.max(5, Math.round(fade))) : 10,
+    countSkipped: settings.sleepDefaultCountSkipped !== false,
+  };
+}
+
 function openSleepTimerModal() {
   const active = sleepTimer.getSleepSnapshot();
-  const config = sleepTimer.getSleepConfig();
+  const remembered = sleepTimer.getSleepConfig();
+  // A fresh modal takes its starting values from Settings → Playback; a running
+  // timer keeps showing its own session configuration. Nothing here writes back
+  // to settings.
+  const config = active.active ? remembered : { ...remembered, ...sleepModalDefaults() };
   const minutes = Number(config.minutes);
   openModal(
     `<form id="sleepTimerForm" class="sleep-form" novalidate>
@@ -2775,7 +5344,7 @@ function hidePowerCountdown() {
   if (!root) return;
   root.classList.remove('show');
   clearTimeout(powerHideTimer);
-  powerHideTimer = setTimeout(() => root.remove(), 220);
+  powerHideTimer = setTimeout(() => root.remove(), motionMs(220));
 }
 
 function confirmDialog(title, message, confirmLabel = 'Confirm', danger = false) {
@@ -3061,11 +5630,15 @@ async function checkForUpdatesFlow(button) {
 const SYNC_OFF_HINT = 'Stays on this PC. This playlist never connects to YouTube.';
 const SYNC_ON_HINT = 'Two-way sync with YouTube Music. Adds, removes, and renames push immediately.';
 
-function newPlaylistModal(track = null) {
+function newPlaylistModal(track = null, tracks = null) {
   // Only seed from a track when the caller explicitly hands one over. A plain
   // "New playlist" action must always start empty, even if an earlier
   // add-to-playlist dialog was cancelled.
   pendingTrackForPlaylist = isTrackId(track?.id) ? track : null;
+  pendingPlaylistTracks = Array.isArray(tracks)
+    ? tracks.filter((entry) => isTrackId(entry?.id))
+    : null;
+  if (pendingPlaylistTracks && !pendingPlaylistTracks.length) pendingPlaylistTracks = null;
   const canSync = canSyncPlaylists();
   const hint = canSync ? SYNC_OFF_HINT : 'Sign in to YouTube Music to create a synced playlist.';
   openModal(`<form id="newPlaylistForm">
@@ -3130,11 +5703,19 @@ function playlistPickerEntries() {
   return entries;
 }
 
-function addToPlaylistModal(track) {
+function addToPlaylistModal(track, options = {}) {
   pendingTrackForPlaylist = track;
+  pendingPlaylistTracks = Array.isArray(options.tracks)
+    ? options.tracks.filter((entry) => isTrackId(entry?.id))
+    : null;
+  if (pendingPlaylistTracks && !pendingPlaylistTracks.length) pendingPlaylistTracks = null;
+  const subtitle =
+    typeof options.subtitle === 'string' && options.subtitle.trim()
+      ? options.subtitle
+      : track.title;
   const playlists = playlistPickerEntries();
   openModal(`<h2>Add to playlist</h2>
-    <p class="modal-text">${esc(track.title)}</p>
+    <p class="modal-text">${esc(subtitle)}</p>
     <div class="playlist-picker">
       ${
         playlists.length
@@ -3649,9 +6230,44 @@ async function removeTrackFromPlaylistFlow(track, context) {
   toast(`Removed from ${name}`, 'success');
 }
 
-function handleMenuAction(action) {
+async function clearHistoryFlow() {
+  const ok = await confirmDialog('Clear listening history?', 'Your recent plays will be removed.', 'Clear', true);
+  if (!ok) {
+    // Prefer the menu trigger; a plain selector list would match the h1 first
+    // because it comes earlier in the header.
+    const view = $('#view');
+    const target =
+      view?.querySelector('[data-action="stats-menu-toggle"]') ||
+      view?.querySelector('[data-action="clear-history"], #settingsDetailTitle');
+    target?.focus({ preventScroll: true });
+    return false;
+  }
+  try {
+    await clearHistory();
+  } catch {
+    toast('Could not clear listening history', 'error');
+    return false;
+  }
+  const remaining = Array.isArray(state.library?.history) ? state.library.history : [];
+  if (!remaining.length) listeningStatsSource = 'all';
+  // Cleared plays should not linger in the cached "From your plays" picks;
+  // the next Home load rebuilds the feed from the now-empty history.
+  state.home = null;
+  renderView({ preserveScroll: true });
+  $('#view').querySelector('#settingsDetailTitle')?.focus({ preventScroll: true });
+  toast('History cleared', 'success');
+  return true;
+}
+
+function handleMenuAction(action, item) {
   if (!menuState) return;
   const { kind, track, context, index, card, type, page } = menuState;
+  if (kind === 'stats') {
+    const runClear = action === 'stats-clear-history';
+    closeMenu();
+    if (runClear) clearHistoryFlow();
+    return;
+  }
   if (kind === 'track') {
     if (action === 'play') {
       const queue = resolveQueue(context);
@@ -3667,7 +6283,19 @@ function handleMenuAction(action) {
         .catch((error) => toast(error.message, 'error'));
     }
     if (action === 'playlist') addToPlaylistModal(track);
-    if (action === 'download') downloadTrack(track);
+    if (action === 'download') {
+      const downloaded = (state.downloads || []).some(
+        (entry) =>
+          entry.id === track.id && entry.status === 'completed' && entry.exists !== false
+      );
+      if (downloaded) {
+        deleteDownload(track.id)
+          .then(() => toast('Removed from download', 'success'))
+          .catch((error) => toast(error.message || 'Could not remove download', 'error'));
+      } else {
+        downloadTrack(track);
+      }
+    }
     if (action === 'remove-from-playlist') {
       // The flow checks the download entry and may ask about the offline file
       // before patching the playlist; closeMenu() at the end of this handler
@@ -3680,9 +6308,19 @@ function handleMenuAction(action) {
       openArtist(track.artist, track.artists?.find((artist) => artist.id)?.id);
     }
     if (action === 'album') {
-      if (track.album?.id) navigate('album', { id: track.album.id });
-      else if (track.album?.name) {
-        navigate('search', { q: `${track.artist || ''} ${track.album.name}`.trim() });
+      if (track.album?.id || track.album?.name) {
+        openAlbum(track.album?.name, track.album?.id, track.album?.artist || track.artist, track.id);
+      }
+    }
+    if (action === 'release') {
+      const releaseId = item?.dataset?.id;
+      if (releaseId) {
+        openAlbum(
+          item?.dataset?.name || '',
+          releaseId,
+          item?.dataset?.artist || '',
+          menuState?.track?.id || ''
+        );
       }
     }
     if (action === 'copy') {
@@ -4010,20 +6648,29 @@ function bindWindowControls() {
     const button = $('[data-win="maximize"]');
     if (button) button.innerHTML = icon(maximized ? 'restore' : 'maximize', 13);
   };
-  window.desktop?.onWindowState?.(({ maximized }) => updateMaxIcon(maximized));
+  const updateFullscreen = (fullscreen) => {
+    document.body.classList.toggle('is-fullscreen', Boolean(fullscreen));
+  };
+  window.desktop?.onWindowState?.((payload = {}) => {
+    if (typeof payload.maximized === 'boolean') updateMaxIcon(payload.maximized);
+    if (typeof payload.fullscreen === 'boolean') updateFullscreen(payload.fullscreen);
+  });
   window.desktop?.isMaximized?.().then(updateMaxIcon);
+  window.desktop?.isFullScreen?.().then(updateFullscreen);
 }
 
 function bindTopbar() {
   $('#backBtn')?.addEventListener('click', () => {
     if (goBack()) {
       updateNav();
+      $('#view')?.scrollTo({ top: 0, behavior: 'instant' });
       loadRoute(state.route);
     }
   });
   $('#forwardBtn')?.addEventListener('click', () => {
     if (goForward()) {
       updateNav();
+      $('#view')?.scrollTo({ top: 0, behavior: 'instant' });
       loadRoute(state.route);
     }
   });
@@ -4063,7 +6710,8 @@ function bindTopbar() {
       !event.target.closest('.context-menu') &&
       !event.target.closest('[data-action="track-menu"]') &&
       !event.target.closest('[data-action="player-menu"]') &&
-      !event.target.closest('[data-action="remote-playlist-menu"]')
+      !event.target.closest('[data-action="remote-playlist-menu"]') &&
+      !event.target.closest('[data-action="stats-menu-toggle"]')
     ) {
       closeMenu();
     }
@@ -4098,7 +6746,7 @@ function bindPlayerBar() {
   seek?.addEventListener('input', () => {
     seekDragging = true;
     const duration = state.player.duration || 0;
-    seek.style.setProperty('--seek', `${(Number(seek.value) / 1000) * 100}%`);
+    seek.style.setProperty('--seek', cssPercent((Number(seek.value) / 1000) * 100));
     $('#pbCurrent').textContent = fmtTime((Number(seek.value) / 1000) * duration);
   });
   seek?.addEventListener('change', () => {
@@ -4109,12 +6757,12 @@ function bindPlayerBar() {
 
   const volume = $('#pbVolume');
   volume?.addEventListener('input', () => {
-    volumeDragging = true;
+    barVolumeDragging = true;
     player.setVolume(Number(volume.value), false);
-    volume.style.setProperty('--vol', `${Number(volume.value) * 100}%`);
+    volume.style.setProperty('--vol', cssPercent(Number(volume.value) * 100));
   });
   volume?.addEventListener('change', () => {
-    volumeDragging = false;
+    barVolumeDragging = false;
     player.setVolume(Number(volume.value), true);
   });
 
@@ -4142,8 +6790,10 @@ function bindKeyboard() {
     const typing = target?.matches?.('input, textarea, select, [contenteditable="true"]');
     if (event.code === 'Space' && target?.closest?.('button')) return;
     if (event.key === 'Escape') {
-      if ($('#menuRoot')?.classList.contains('open')) closeMenu();
-      else if ($('#modalRoot')?.classList.contains('open')) closeModal(false);
+      if ($('#menuRoot')?.classList.contains('open')) {
+        closeMenu();
+      } else if ($('#modalRoot')?.classList.contains('open')) closeModal(false);
+      else if (fullVolumeOpen) setFullVolumeOpen(false);
       else if (state.player.fullOpen) player.toggleFullPlayer(false);
       else hideSuggestions();
       return;
@@ -4177,6 +6827,170 @@ function bindKeyboard() {
       player.setVolume(Math.max(0, state.player.volume - 0.05));
     }
   });
+  document.addEventListener('scroll', closeMenuOnPageScroll, { capture: true, passive: true });
+}
+
+async function fetchReleaseTracks(releaseId) {
+  const id = String(releaseId || '').trim();
+  if (!id) throw new Error('No playable songs in this release');
+  const data = await api.get(`/api/release/${encodeURIComponent(id)}/tracks`);
+  if (!data || typeof data !== 'object' || !Array.isArray(data.tracks)) {
+    throw new Error('Could not load this release');
+  }
+  const tracks = data.tracks.filter((track) => isTrackId(track?.id));
+  if (!tracks.length) throw new Error('No playable songs in this release');
+  return { ...data, tracks };
+}
+
+// A resolved catalog with no loaded release page and failed pages carries no
+// usable catalog data at all: treat it as a total load failure so the artist
+// page falls back to page tracks and Artist Songs shows the calm error state
+// with Retry instead of an empty list.
+function isArtistCatalogUnavailable(result) {
+  if (!result || !Array.isArray(result.releases) || result.releases.length > 0) return false;
+  const failedPages = Array.isArray(result.failedPages) ? result.failedPages : [];
+  if (!failedPages.length) return false;
+  const loadedPages = Number(result.pages?.loaded);
+  return !Number.isFinite(loadedPages) || loadedPages <= 0;
+}
+
+function artistCatalogViewOptions() {
+  return {
+    catalog: artistCatalog,
+    catalogLoading: artistCatalogLoading,
+    catalogError: artistCatalogError,
+  };
+}
+
+function patchArtistTopSongs() {
+  if (state.route?.name !== 'artist' || !state.page) return;
+  const host = $('#view #artistTopSongs');
+  if (!host) return;
+  const nextHtml = views.artistTopSongs(state.page, artistCatalogViewOptions());
+  if (host.innerHTML === nextHtml) return;
+  host.innerHTML = nextHtml;
+  hydrateArtwork(host);
+}
+
+function patchArtistLatestRelease() {
+  if (state.route?.name !== 'artist' || !state.page) return;
+  const host = $('#view .artist-latest-release-host');
+  if (!host) return;
+  const latest = artistCatalog ? artistCatalog.latestRelease ?? null : state.page.latestRelease ?? null;
+  const nextHtml = latest ? views.latestReleaseCard(latest) : '';
+  if (host.innerHTML === nextHtml) return;
+  host.innerHTML = nextHtml;
+  hydrateArtwork(host);
+}
+
+function patchArtistSongsBody() {
+  if (state.route?.name !== 'artist-songs' || !state.page) return;
+  const host = $('#view #artistSongsBody');
+  if (!host) return;
+  host.innerHTML = views.artistSongsBody(state.page, artistCatalogViewOptions());
+  hydrateArtwork(host);
+}
+
+function patchArtistCatalogView() {
+  if (state.route?.name === 'artist') {
+    patchArtistTopSongs();
+    patchArtistLatestRelease();
+  } else if (state.route?.name === 'artist-songs') {
+    patchArtistSongsBody();
+  }
+}
+
+function maybeAutoLoadArtistCatalog() {
+  const route = state.route;
+  if (!isArtistRouteName(route?.name)) return;
+  const artistId = String(state.page?.id || '').trim();
+  if (!artistId || state.pageLoading || state.pageError) return;
+  if (artistFlowId && artistFlowId !== artistId) return;
+  // After a total failure, wait for an explicit Retry; route switches between
+  // artist and artist-songs must not re-issue requests on their own.
+  if (artistCatalog || artistCatalogLoading || artistCatalogError) return;
+  startArtistCatalogLoad({ useCache: true });
+}
+
+function startArtistCatalogLoad({ retryFailed = false, useCache = false } = {}) {
+  const route = state.route;
+  const artistId = String(state.page?.id || '').trim();
+  if (!isArtistRouteName(route?.name) || !artistId || artistCatalogLoading) return;
+  if (artistFlowId && artistFlowId !== artistId) return;
+  const token = ++artistCatalogToken;
+  artistCatalogLoading = true;
+  artistCatalogError = '';
+  // A usable cached catalog paints synchronously so revisits and artist <->
+  // artist-songs transitions never flash a skeleton or refetch.
+  let paintedFromCache = false;
+  if (useCache) {
+    const cached = artistCatalogLoader.getCached(artistId);
+    if (cached && !isArtistCatalogUnavailable(cached)) {
+      artistCatalog = buildArtistCatalog({ artist: state.page, catalog: cached });
+      paintedFromCache = true;
+    }
+  }
+  // Patch only the mounted catalog hosts (Top Songs/Latest Release or the
+  // Artist Songs body); unrelated sections stay put.
+  patchArtistCatalogView();
+  const isCurrent = () =>
+    token === artistCatalogToken && isArtistRouteName(state.route?.name) && state.page?.id === artistId;
+  const settleFinished = () => {
+    artistCatalogLoading = false;
+    patchArtistCatalogView();
+  };
+  const finish = (result) => {
+    if (paintedFromCache && result && result.fromCache) {
+      artistCatalogLoading = false;
+      return;
+    }
+    if (isArtistCatalogUnavailable(result)) {
+      if (artistCatalog) {
+        // A cached catalog is still usable: keep it on screen and keep the
+        // failed refresh details internal.
+        artistCatalogError = '';
+        settleFinished();
+        return;
+      }
+      artistCatalog = null;
+      artistCatalogError = ARTIST_CATALOG_LOAD_ERROR;
+      settleFinished();
+      return;
+    }
+    artistCatalog = buildArtistCatalog({ artist: state.page, catalog: result });
+    artistCatalogError = '';
+    settleFinished();
+  };
+  const options = {
+    onStale: (cached) => {
+      // A cached total-failure result has nothing usable to paint; usable
+      // cached data stays on screen while a refresh runs.
+      if (!isCurrent() || !cached || isArtistCatalogUnavailable(cached)) return;
+      artistCatalog = buildArtistCatalog({ artist: state.page, catalog: cached });
+      artistCatalogError = '';
+      patchArtistCatalogView();
+    },
+  };
+  if (retryFailed) options.retryFailed = true;
+  else if (useCache) options.refresh = false;
+  artistCatalogLoader
+    .loadCatalog(artistId, options)
+    .then((result) => {
+      if (!isCurrent()) return;
+      finish(result);
+    })
+    .catch((error) => {
+      if (!isCurrent()) return;
+      if (error && (error.name === 'AbortError' || error.code === 'ABORT_ERR')) return;
+      if (artistCatalog) {
+        artistCatalogError = '';
+        settleFinished();
+        return;
+      }
+      artistCatalog = null;
+      artistCatalogError = ARTIST_CATALOG_LOAD_ERROR;
+      settleFinished();
+    });
 }
 
 async function handleAction(action, el, event) {
@@ -4191,11 +7005,17 @@ async function handleAction(action, el, event) {
       }
       const queue = resolveQueue(el.dataset.context);
       const index = Number(el.dataset.index);
-      if (queue.length && queue[index]) {
-        player.playQueue(queue, index, playerQueueContext(el.dataset.context));
+      const clickedId = el.dataset.id;
+      let playIndex = -1;
+      if (queue.length) {
+        if (Number.isFinite(index) && queue[index]?.id === clickedId) playIndex = index;
+        else playIndex = queue.findIndex((track) => track?.id === clickedId);
+      }
+      if (playIndex >= 0) {
+        player.playQueue(queue, playIndex, playerQueueContext(el.dataset.context));
       } else {
-        const track = findInPools(el.dataset.id) || trackFromRow(el);
-        player.playTrack(track);
+        const track = findInPools(clickedId) || trackFromRow(el);
+        if (track?.id) player.playTrack(track);
       }
       break;
     }
@@ -4461,6 +7281,34 @@ async function handleAction(action, el, event) {
       navigate('artist', { id });
       break;
     }
+    case 'artist-songs-open': {
+      const id = state.page?.id || el.dataset.id || '';
+      if (state.route.name !== 'artist' || !id) break;
+      artistReturnState = {
+        artistId: id,
+        scrollTop: $('#view')?.scrollTop || 0,
+        focusSelector: '[data-action="artist-songs-open"]',
+      };
+      navigate('artist-songs', { id, name: state.page?.title || '' });
+      break;
+    }
+    case 'artist-songs-back': {
+      const id = el.dataset.id || state.page?.id || '';
+      if (!id) break;
+      const previous = state.navStack[state.navIndex - 1];
+      if (previous?.name === 'artist' && previous.params?.id === id && goBack()) {
+        updateNav();
+        loadRoute(state.route);
+      } else {
+        navigate('artist', { id });
+      }
+      break;
+    }
+    case 'artist-catalog-retry': {
+      if (artistCatalogLoading || !isArtistRouteName(state.route.name) || !state.page?.id) break;
+      startArtistCatalogLoad({ retryFailed: true });
+      break;
+    }
     case 'play-page':
       if (state.page?.tracks?.length) player.playQueue(state.page.tracks, 0, { type: state.page.kind, id: state.page.id });
       break;
@@ -4558,13 +7406,75 @@ async function handleAction(action, el, event) {
       break;
     }
     case 'open-artist': {
+      // Nested artist links inside playable stats rows stop here instead of
+      // bubbling into row playback.
       event.preventDefault();
+      event.stopPropagation();
       await openArtist(el.dataset.name, el.dataset.id);
       break;
     }
     case 'open-album': {
-      const id = el.dataset.id;
-      if (id) navigate('album', { id });
+      event.preventDefault();
+      event.stopPropagation();
+      await openAlbum(el.dataset.name, el.dataset.id, el.dataset.artist, el.dataset.trackId);
+      break;
+    }
+    case 'release-card': {
+      event.preventDefault();
+      event.stopPropagation();
+      openAlbum(el.dataset.name, el.dataset.id);
+      break;
+    }
+    case 'release-play': {
+      event.preventDefault();
+      event.stopPropagation();
+      if (el.dataset.busy || el.disabled) break;
+      const originalNodes = Array.from(el.childNodes);
+      const releaseId = el.dataset.id;
+      el.dataset.busy = '1';
+      el.disabled = true;
+      const spinner = document.createElement('span');
+      spinner.className = 'btn-spinner';
+      el.replaceChildren(spinner, document.createTextNode(' Loading…'));
+      try {
+        const data = await fetchReleaseTracks(releaseId);
+        player.playQueue(data.tracks, 0, { type: 'album', id: releaseId });
+      } catch {
+        toast('Could not load this release', 'error');
+      } finally {
+        el.disabled = false;
+        el.replaceChildren(...originalNodes);
+        delete el.dataset.busy;
+      }
+      break;
+    }
+    case 'release-add': {
+      event.preventDefault();
+      event.stopPropagation();
+      if (el.dataset.busy || el.disabled) break;
+      const originalNodes = Array.from(el.childNodes);
+      const releaseId = el.dataset.id;
+      el.dataset.busy = '1';
+      el.disabled = true;
+      const spinner = document.createElement('span');
+      spinner.className = 'btn-spinner';
+      el.replaceChildren(spinner, document.createTextNode(' Loading…'));
+      try {
+        const data = await fetchReleaseTracks(releaseId);
+        const count = data.tracks.length;
+        const title =
+          String(data.title || '').trim() ||
+          String(el.closest('.latest-release')?.dataset.name || '').trim() ||
+          'this release';
+        const subtitle = `${count} ${count === 1 ? 'song' : 'songs'} · ${title}`;
+        addToPlaylistModal(data.tracks[0], { tracks: data.tracks, subtitle });
+      } catch {
+        toast('Could not load this release', 'error');
+      } finally {
+        el.disabled = false;
+        el.replaceChildren(...originalNodes);
+        delete el.dataset.busy;
+      }
       break;
     }
     case 'refresh-downloads': {
@@ -4614,14 +7524,163 @@ async function handleAction(action, el, event) {
       await deleteDownloadedEntriesFlow(downloadedEntriesForAlbum(state.page), state.page.title);
       break;
     }
+    case 'settings-open': {
+      const page = String(el.dataset.page || '');
+      if (!SETTINGS_DETAIL_IDS.has(page)) break;
+      settingsReturnFocusPage = page;
+      navigate('settings', { page });
+      break;
+    }
+    case 'settings-back': {
+      const currentPage = settingsPageId();
+      settingsReturnFocusPage = currentPage;
+      const previous = state.navStack[state.navIndex - 1];
+      const previousIsRoot = previous?.name === 'settings' && !previous?.params?.page;
+      if (previousIsRoot && goBack()) {
+        updateNav();
+        $('#view')?.scrollTo({ top: 0, behavior: 'instant' });
+        loadRoute(state.route);
+      } else {
+        navigate('settings');
+      }
+      break;
+    }
+    case 'stats-range': {
+      const range = String(el.dataset.range || '');
+      if (!['30d', '6m', 'all'].includes(range)) break;
+      listeningStatsRange = range;
+      renderView({ preserveScroll: true });
+      $('#view')
+        .querySelector(`[data-action="stats-range"][data-range="${range}"]`)
+        ?.focus({ preventScroll: true });
+      break;
+    }
+    case 'stats-menu-toggle': {
+      const empty = !(Array.isArray(state.library?.history) && state.library.history.length);
+      openMenu(
+        `<button type="button" data-menu="stats-clear-history"${
+          empty ? ' disabled' : ''
+        }>${icon('trash', 16)} Clear listening history</button>`,
+        { kind: 'stats' },
+        el
+      );
+      el.setAttribute('aria-expanded', 'true');
+      $('#menuRoot .context-menu button:not([disabled])')?.focus({ preventScroll: true });
+      break;
+    }
+    case 'stats-share': {
+      try {
+        const text = views.listeningStatsSummary(listeningStatsRange, listeningStatsSource);
+        let copied = false;
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          }
+        } catch {}
+        if (!copied && window.desktop?.copyText) {
+          try {
+            await window.desktop.copyText(text);
+            copied = true;
+          } catch {}
+        }
+        if (!copied) throw new Error('Clipboard unavailable');
+        toast('Listening summary copied', 'success');
+      } catch {
+        toast('Could not copy listening summary', 'error');
+      }
+      break;
+    }
+    case 'eq-preset': {
+      const preset = String(el.dataset.value || '');
+      if (!Object.prototype.hasOwnProperty.call(views.EQ_PRESETS, preset)) break;
+      await applyEqPreset(preset);
+      renderView({ preserveScroll: true });
+      break;
+    }
+    case 'reset-equalizer': {
+      clearTimeout(eqPatchTimer);
+      eqPatchTimer = null;
+      invalidateSettingsPatches(['eq']);
+      await patchSettings({
+        eq: { enabled: false, preset: 'Flat', preamp: 0, gains: Array(10).fill(0) },
+      });
+      renderView({ preserveScroll: true });
+      break;
+    }
+    case 'kawarp-speed-preset': {
+      const speed = Number(el.dataset.value);
+      if (!Number.isFinite(speed)) break;
+      cancelRangePatches(['kawarpAnimationSpeed']);
+      await patchSettings({ kawarpAnimationSpeed: speed });
+      break;
+    }
+    case 'lyrics-font-preset': {
+      const value = String(el.dataset.value || '');
+      if (!['small', 'medium', 'large'].includes(value)) break;
+      cancelRangePatches(['lyricsFontSizeCustom']);
+      await patchSettings({ lyricsFontSize: value, lyricsFontSizeCustom: null });
+      break;
+    }
+    case 'lyrics-spacing-preset': {
+      const value = String(el.dataset.value || '');
+      if (!['compact', 'normal', 'relaxed'].includes(value)) break;
+      cancelRangePatches(['lyricsLineSpacingCustom']);
+      await patchSettings({ lyricsLineSpacing: value, lyricsLineSpacingCustom: null });
+      break;
+    }
+    case 'reset-kawarp-settings':
+      cancelRangePatches(KAWARP_SETTING_KEYS);
+      await patchSettings(settingsGroupDefaults(KAWARP_SETTING_KEYS));
+      break;
+    case 'reset-lyrics-settings':
+      cancelRangePatches(LYRIC_SETTING_KEYS);
+      await patchSettings(settingsGroupDefaults(LYRIC_SETTING_KEYS));
+      break;
+    case 'reset-sleep-defaults':
+      cancelRangePatches(SLEEP_DEFAULT_KEYS);
+      await patchSettings(settingsGroupDefaults(SLEEP_DEFAULT_KEYS));
+      break;
+    case 'motion-speed-preset': {
+      const value = Number(el.dataset.value);
+      if (!Number.isFinite(value)) break;
+      cancelRangePatches(MOTION_SETTING_KEYS);
+      await patchSettings({ motionSpeed: value });
+      break;
+    }
+    case 'reset-motion-settings':
+      cancelRangePatches(MOTION_SETTING_KEYS);
+      await patchSettings(settingsGroupDefaults(MOTION_SETTING_KEYS));
+      break;
+    case 'sidebar-width-preset': {
+      const value = String(el.dataset.value || '');
+      if (!['slim', 'normal', 'wide'].includes(value)) break;
+      cancelRangePatches(['sidebarWidth']);
+      await patchSettings({ sidebarWidth: value });
+      break;
+    }
+    case 'reset-interface-settings':
+      cancelRangePatches(INTERFACE_SETTING_KEYS);
+      await patchSettings(settingsGroupDefaults(INTERFACE_SETTING_KEYS));
+      break;
+    case 'reset-download-concurrency':
+      cancelRangePatches(DOWNLOAD_CONCURRENCY_KEYS);
+      await patchSettings(settingsGroupDefaults(DOWNLOAD_CONCURRENCY_KEYS));
+      break;
     case 'toggle-setting': {
       const key = el.dataset.key;
+      let saved;
       if (key === 'eq.enabled') {
-        await patchSettings({ eq: { ...state.settings.eq, enabled: !state.settings.eq.enabled } });
+        // A pending band drag must not fire after the enable toggle and flip
+        // the preset/gains back to the pre-toggle snapshot.
+        clearTimeout(eqPatchTimer);
+        eqPatchTimer = null;
+        invalidateSettingsPatches(['eq']);
+        saved = await patchSettings({ eq: { ...state.settings.eq, enabled: !state.settings.eq.enabled } });
       } else {
-        await patchSettings({ [key]: !state.settings[key] });
+        saved = await patchSettings({ [key]: !state.settings[key] });
       }
-      if (key === 'useLoginForBrowse') {
+      if (key === 'useLoginForBrowse' && saved === true) {
         state.home = null;
         state.search.results = null;
         toast(
@@ -4631,7 +7690,7 @@ async function handleAction(action, el, event) {
           'success'
         );
       }
-      if (key === 'allowAgeRestricted') {
+      if (key === 'allowAgeRestricted' && saved === true) {
         toast(
           state.settings.allowAgeRestricted
             ? state.account.signedIn
@@ -4641,7 +7700,7 @@ async function handleAction(action, el, event) {
           'success'
         );
       }
-      if (key === 'songsOnly') {
+      if (key === 'songsOnly' && saved === true) {
         state.home = null;
         state.search.results = null;
         state.explore.charts = null;
@@ -4656,18 +7715,31 @@ async function handleAction(action, el, event) {
         );
       }
       if (key.startsWith('discord')) {
-        syncDiscordPresence({ force: true });
+        if (saved === true) syncDiscordPresence({ force: true });
+        patchDiscordPreview();
         patchDiscordSettingsCard();
+        break;
+      }
+      // The expanded Appearance/Playback controls patch in place, so a toggle
+      // never rebuilds Settings or restarts the live preview mid-interaction.
+      if (IN_PLACE_TOGGLE_KEYS.has(key)) {
+        patchExpandedSettingsUi();
         break;
       }
       renderView({ preserveScroll: true });
       break;
     }
     case 'accent-mode':
+      clearTimeout(accentPatchTimer);
+      accentPatchTimer = null;
+      invalidateSettingsPatches(['accent', 'customAccent']);
       await patchSettings({ accent: 'dynamic' });
       renderView({ preserveScroll: true });
       break;
     case 'accent-color':
+      clearTimeout(accentPatchTimer);
+      accentPatchTimer = null;
+      invalidateSettingsPatches(['accent', 'customAccent']);
       await patchSettings({ accent: 'custom', customAccent: el.dataset.color });
       renderView({ preserveScroll: true });
       break;
@@ -4755,6 +7827,16 @@ async function handleAction(action, el, event) {
         true
       );
       if (!ok) break;
+      // Drop debounced slider edits and let any in-flight settings PATCH land
+      // before the import replaces library.json, so a pre-import write cannot
+      // queue up behind the dialog and overwrite the restored values.
+      cancelRangePatches([...rangeSettingTimers.keys()]);
+      clearTimeout(accentPatchTimer);
+      accentPatchTimer = null;
+      clearTimeout(eqPatchTimer);
+      eqPatchTimer = null;
+      invalidateSettingsPatches(['accent', 'customAccent', 'eq']);
+      await flushSettingsWrites();
       let result = null;
       try {
         result = await importData();
@@ -4772,9 +7854,16 @@ async function handleAction(action, el, event) {
         );
         break;
       }
+      // The server just replaced the store: forget any discarded queue and
+      // ignore late responses from before the import.
+      resetSettingsWrites();
       toast('Backup restored. Reloading...', 'success');
       try {
         await loadLibrary();
+        // loadLibrary adopts the restored settings and theme, but every live
+        // consumer (motion speed, sidebar width, body classes, lyrics,
+        // Kawarp, Full Player background) must be re-applied in place.
+        emit('settings:changed', { ...state.settings });
         renderAll();
       } catch (error) {
         toast(error.message || 'Backup restored, but the library could not reload', 'error');
@@ -4782,11 +7871,7 @@ async function handleAction(action, el, event) {
       break;
     }
     case 'clear-history': {
-      const ok = await confirmDialog('Clear listening history?', 'Your recent plays will be removed.', 'Clear', true);
-      if (!ok) break;
-      await clearHistory();
-      renderView({ preserveScroll: true });
-      toast('History cleared', 'success');
+      await clearHistoryFlow();
       break;
     }
     case 'open-link':
@@ -4809,6 +7894,13 @@ async function handleAction(action, el, event) {
       event.stopPropagation();
       player.removeFromQueue(Number(el.dataset.index));
       renderPanel();
+      break;
+    case 'queue-remove-safe':
+      event.stopPropagation();
+      if (el.dataset.id) player.removeTrackFromQueue(el.dataset.id);
+      break;
+    case 'full-tab':
+      setFullPlayerTab(el.dataset.ftab);
       break;
     case 'play-related':
       player.playRelated(state.player.related[Number(el.dataset.index)]);
@@ -4838,11 +7930,20 @@ async function handleAction(action, el, event) {
     case 'like-current':
       if (state.player.current) toggleLike(state.player.current).catch((error) => toast(error.message, 'error'));
       break;
-    case 'open-queue':
-      openQueuePanel();
-      break;
     case 'download-current':
       if (state.player.current) downloadTrack(state.player.current);
+      break;
+    case 'add-to-playlist-current':
+      if (state.player.current) addToPlaylistModal(state.player.current);
+      break;
+    case 'full-sleep':
+      openSleepTimerModal();
+      break;
+    case 'full-volume-toggle':
+      setFullVolumeOpen(!fullVolumeOpen);
+      break;
+    case 'toggle-cover-centered':
+      toggleFullCoverCentered();
       break;
     case 'close-full':
       player.toggleFullPlayer(false);
@@ -4857,7 +7958,14 @@ async function handleAction(action, el, event) {
       navigate('downloads');
       break;
     case 'nav-settings':
-      navigate('settings');
+      if (state.route.name === 'settings') {
+        if (settingsPageId()) {
+          settingsReturnFocusPage = '';
+          navigate('settings', {}, { push: false, replace: true });
+        }
+      } else {
+        navigate('settings');
+      }
       break;
     case 'nav-liked':
       navigate('liked');
@@ -4890,6 +7998,7 @@ function bindViewEvents() {
     true
   );
   document.addEventListener('click', (event) => {
+    if (fullVolumeOpen && !event.target.closest?.('[data-full-volume]')) setFullVolumeOpen(false);
     const actionEl = event.target.closest('[data-action]');
     if (!actionEl) return;
     const action = actionEl.dataset.action;
@@ -4903,31 +8012,63 @@ function bindViewEvents() {
     });
   });
 
+  document.addEventListener('focusout', (event) => {
+    const next = event.relatedTarget;
+    if (fullVolumeOpen) {
+      const wrap = $('#fullPlayer [data-full-volume]');
+      if (wrap && wrap.contains(event.target) && !(next && wrap.contains(next))) setFullVolumeOpen(false);
+    }
+  });
+
   document.addEventListener(
     'keydown',
     (event) => {
       if (event.key !== 'Enter' && event.key !== ' ') return;
-      const link = event.target.closest?.('.artist-link');
-      if (!link || event.target !== link) return;
+      const link = event.target.closest?.('.artist-link, .album-link');
+      if (link && event.target === link) {
+        event.preventDefault();
+        event.stopPropagation();
+        link.click();
+        return;
+      }
+      // The Latest Release card is a role=button div; its inner Play/Add pills
+      // keep native keyboard activation and never trigger card navigation.
+      const releaseCard = event.target.closest?.('.latest-release[role="button"][data-action]');
+      if (releaseCard && event.target === releaseCard) {
+        event.preventDefault();
+        event.stopPropagation();
+        releaseCard.click();
+        return;
+      }
+      // Track rows are role=button divs, so Enter/Space must activate the row
+      // in the capture phase before the global Space play/pause shortcut.
+      const row = event.target.closest?.('.track-row[data-action="play-track"]');
+      if (row && event.target === row) {
+        event.preventDefault();
+        event.stopPropagation();
+        row.click();
+        return;
+      }
+      // Stats rows/cards are role=button divs; inner buttons keep their own
+      // native keyboard activation. Capture + stop keeps the global Space
+      // play/pause shortcut from firing as well.
+      const card = event.target.closest?.('.stats-page [role="button"][data-action]');
+      if (!card || event.target !== card) return;
       event.preventDefault();
       event.stopPropagation();
-      link.click();
+      card.click();
     },
     true
   );
 
-  document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' && event.key !== ' ') return;
-    const row = event.target.closest?.('.track-row[data-action="play-track"]');
-    if (!row || event.target !== row) return;
-    event.preventDefault();
-    row.click();
-  });
-
   document.addEventListener('contextmenu', (event) => {
     const card = event.target.closest('[data-action="card"]');
     const row = event.target.closest('[data-action="play-track"]');
-    const queueRow = event.target.closest('.queue-list .queue-row[data-action="queue-jump"]');
+    // Queue rows and Related rows share the same markup and track menu. Related
+    // keeps its own play action, so match both actions explicitly.
+    const listRow = event.target.closest(
+      '.queue-list .queue-row[data-action="queue-jump"], .queue-list .queue-row[data-action="play-related"]'
+    );
     const local = event.target.closest('[data-action="open-local-playlist"]');
     if (local) {
       const playlist = state.library.playlists.find((entry) => entry.id === local.dataset.id);
@@ -4955,13 +8096,13 @@ function bindViewEvents() {
       openTrackMenu(trackForAction(row), row, row.dataset.context, Number(row.dataset.index));
       return;
     }
-    if (queueRow) {
+    if (listRow) {
       event.preventDefault();
       openTrackMenu(
-        trackForAction(queueRow),
-        queueRow,
-        queueRow.dataset.context || 'queue',
-        Number(queueRow.dataset.index)
+        trackForAction(listRow),
+        listRow,
+        listRow.dataset.context || 'queue',
+        Number(listRow.dataset.index)
       );
     }
   });
@@ -4969,7 +8110,7 @@ function bindViewEvents() {
   $('#menuRoot')?.addEventListener('click', (event) => {
     const item = event.target.closest('[data-menu]');
     if (!item) return;
-    handleMenuAction(item.dataset.menu);
+    handleMenuAction(item.dataset.menu, item);
   });
 
   $('#modalRoot')?.addEventListener('click', async (event) => {
@@ -4989,13 +8130,47 @@ function bindViewEvents() {
     }
     if (action === 'new-playlist') {
       const pending = pendingTrackForPlaylist;
+      const pendingTracks = pendingPlaylistTracks;
       closeModal(null);
-      setTimeout(() => newPlaylistModal(pending), 80);
+      setTimeout(() => newPlaylistModal(pending, pendingTracks), 80);
     }
     if (action === 'add-to-playlist') {
       const track = pendingTrackForPlaylist;
+      const pendingTracks = pendingPlaylistTracks;
       const remoteId = button.dataset.remoteId || '';
       const name = button.dataset.name || 'playlist';
+      if (pendingTracks && pendingTracks.length) {
+        closeModal(true);
+        if (remoteId) {
+          const count = pendingTracks.length;
+          toast(`Added ${count} song${count === 1 ? '' : 's'} to ${name}`, 'success');
+          addTracksToAccountPlaylist(remoteId, pendingTracks, { name }).catch((error) =>
+            toast(error.message, 'error')
+          );
+        } else {
+          const playlist = state.library.playlists.find(
+            (entry) => entry.id === button.dataset.id
+          );
+          if (playlist) {
+            const missing = pendingTracks.filter(
+              (entry) => !playlist.tracks.some((existing) => existing.id === entry.id)
+            );
+            if (!missing.length) {
+              toast(`Already in ${playlist.name}`, 'success');
+            } else {
+              const count = missing.length;
+              toast(
+                `Added ${count} song${count === 1 ? '' : 's'} to ${playlist.name}`,
+                'success'
+              );
+              addTracksToPlaylist(playlist.id, pendingTracks).catch((error) =>
+                toast(error.message, 'error')
+              );
+            }
+          }
+        }
+        return;
+      }
       const playlist =
         !remoteId && track
           ? state.library.playlists.find((entry) => entry.id === button.dataset.id)
@@ -5062,8 +8237,14 @@ function bindViewEvents() {
       const requestedMode = String(data.get('syncMode') || 'off');
       const syncMode = requestedMode === 'on' && canSyncPlaylists() ? 'on' : 'off';
       const pending = pendingTrackForPlaylist;
+      const pendingTracks = pendingPlaylistTracks;
       pendingTrackForPlaylist = null;
-      const { playlist, done } = createPlaylist(name, description, { track: pending, syncMode });
+      pendingPlaylistTracks = null;
+      const { playlist, done } = createPlaylist(name, description, {
+        track: pending,
+        tracks: pendingTracks,
+        syncMode,
+      });
       closeModal(true);
       toast('Playlist created', 'success');
       navigate('local-playlist', { id: playlist.id });
@@ -5108,43 +8289,84 @@ function bindViewEvents() {
       return;
     }
     if (el.dataset.action === 'select-setting') {
+      const key = el.dataset.key;
       let value = el.value;
       if (el.dataset.number === 'true') value = Number(value);
-      await patchSettings({ [el.dataset.key]: value });
-      if (el.dataset.key === 'imageCacheLimit' && state.cache.image) {
-        state.cache.image.limit = value * 1024 * 1024;
+      const saved = await patchSettings({ [key]: value });
+      // Cache limits only move after the server accepted the new limit; a
+      // failed save has already rolled state.settings back.
+      if (saved === true) {
+        if (key === 'imageCacheLimit' && state.cache.image) {
+          state.cache.image.limit = value * 1024 * 1024;
+        }
+        if (key === 'songCacheLimit' && state.cache.audio) {
+          state.cache.audio.limit = value * 1024 * 1024;
+        }
       }
-      if (el.dataset.key === 'songCacheLimit' && state.cache.audio) {
-        state.cache.audio.limit = value * 1024 * 1024;
-      }
-      if (el.dataset.key.startsWith('discord')) {
-        syncDiscordPresence({ force: true });
+      if (key.startsWith('discord')) {
+        if (saved === true) syncDiscordPresence({ force: true });
         patchDiscordPreview();
         patchDiscordSettingsCard();
+      } else if (IN_PLACE_SELECT_KEYS.has(key)) {
+        patchExpandedSettingsUi();
       } else {
         renderView({ preserveScroll: true });
       }
-      if (el.dataset.key === 'imageCacheLimit' || el.dataset.key === 'songCacheLimit') refreshCacheStats();
-    }
-    if (el.dataset.action === 'eq-preset') {
-      const preset = el.value;
-      const gains = [...(views.EQ_PRESETS[preset] || Array(10).fill(0))];
-      await patchSettings({ eq: { ...state.settings.eq, preset, gains } });
-      renderView({ preserveScroll: true });
+      if ((key === 'imageCacheLimit' || key === 'songCacheLimit') && saved === true) refreshCacheStats();
     }
   });
 
   document.addEventListener('input', (event) => {
     if (event.target.id === 'customAccent') {
       const color = event.target.value;
-      clearTimeout(settingsPatchTimer);
-      settingsPatchTimer = setTimeout(() => {
-        patchSettings({ accent: 'custom', customAccent: color }).catch(() => {});
+      // A newer pick supersedes any in-flight save for the old color so a slow
+      // failure cannot roll the accent back under the drag.
+      invalidateSettingsPatches(['accent', 'customAccent']);
+      clearTimeout(accentPatchTimer);
+      accentPatchTimer = setTimeout(() => {
+        accentPatchTimer = null;
+        patchSettings({ accent: 'custom', customAccent: color }).then((saved) => {
+          if (saved === false) restoreSettingControl('customAccent');
+        });
       }, 180);
+      return;
+    }
+    if (event.target.id === 'fullVolume') {
+      fullVolumeDragging = true;
+      player.setVolume(Number(event.target.value), false);
+      event.target.style.setProperty('--vol', cssPercent(Number(event.target.value) * 100));
       return;
     }
     const el = event.target.closest('[data-action]');
     if (!el) return;
+    if (el.dataset.action === 'settings-range') {
+      const key = el.dataset.key;
+      if (!key) return;
+      let value = Number(el.value);
+      if (!Number.isFinite(value)) return;
+      if (RANGE_INTEGER_KEYS.has(key)) value = Math.round(value);
+      state.settings[key] = value;
+      // The optimistic value is already newer than anything in flight; bump the
+      // key's revision so an older failing PATCH cannot roll it back mid-drag.
+      invalidateSettingsPatches([key]);
+      updateRangeFill(el, value);
+      // patchExpandedSettingsUi() skips a focused slider so it never fights a
+      // drag or keyboard adjustment; keep its value label live from here.
+      const rangeLabel = $(`#view [data-range-value="${key}"]`);
+      if (rangeLabel) rangeLabel.textContent = views.formatSettingValue(key, value);
+      syncLiveSettingPreview();
+      clearTimeout(rangeSettingTimers.get(key));
+      rangeSettingTimers.set(
+        key,
+        setTimeout(() => {
+          rangeSettingTimers.delete(key);
+          patchSettings({ [key]: value }).then((saved) => {
+            if (saved === false) restoreSettingControl(key);
+          });
+        }, 180)
+      );
+      return;
+    }
     if (el.dataset.action === 'eq-band') {
       const index = Number(el.dataset.index);
       const gains = [...(state.settings.eq.gains || [])];
@@ -5152,35 +8374,60 @@ function bindViewEvents() {
       state.settings.eq.gains = gains;
       state.settings.eq.preset = 'Custom';
       const label = $(`#eqValue${index}`);
-      if (label) label.textContent = `${Number(el.value) > 0 ? '+' : ''}${el.value}`;
-      clearTimeout(settingsPatchTimer);
-      settingsPatchTimer = setTimeout(() => {
-        patchSettings({ eq: { ...state.settings.eq, gains } }).catch(() => {});
+      if (label) label.textContent = `${Number(el.value) > 0 ? '+' : ''}${el.value} dB`;
+      const eqRoot = $('#view');
+      if (eqRoot) syncEqPresetUi(eqRoot, state.settings.eq);
+      invalidateSettingsPatches(['eq']);
+      clearTimeout(eqPatchTimer);
+      eqPatchTimer = setTimeout(() => {
+        eqPatchTimer = null;
+        patchSettings({ eq: { ...state.settings.eq, gains } }).then((saved) => {
+          if (saved === false) restoreSettingControl('eq');
+        });
       }, 220);
     }
     if (el.dataset.action === 'eq-preamp') {
       const value = Number(el.value);
       state.settings.eq.preamp = value;
+      updateRangeFill(el, value);
       const label = $('#eqPreampValue');
       if (label) label.textContent = `${value > 0 ? '+' : ''}${value} dB`;
-      clearTimeout(settingsPatchTimer);
-      settingsPatchTimer = setTimeout(() => {
-        patchSettings({ eq: { ...state.settings.eq, preamp: value } }).catch(() => {});
+      invalidateSettingsPatches(['eq']);
+      clearTimeout(eqPatchTimer);
+      eqPatchTimer = setTimeout(() => {
+        eqPatchTimer = null;
+        patchSettings({ eq: { ...state.settings.eq, preamp: value } }).then((saved) => {
+          if (saved === false) restoreSettingControl('eq');
+        });
       }, 220);
     }
     if (el.id === 'fullSeek') {
       seekDragging = true;
       const duration = state.player.duration || 0;
-      el.style.setProperty('--seek', `${(Number(el.value) / 1000) * 100}%`);
+      el.style.setProperty('--seek', cssPercent((Number(el.value) / 1000) * 100));
       if ($('#fullCurrent')) $('#fullCurrent').textContent = fmtTime((Number(el.value) / 1000) * duration);
     }
   });
 
   document.addEventListener('change', (event) => {
+    if (event.target.matches?.('[data-stats-source]')) {
+      const source = String(event.target.value || 'all');
+      if (!['all', 'on_this_pc', 'offline_downloads', 'cached_streams', 'unknown'].includes(source)) {
+        return;
+      }
+      listeningStatsSource = source;
+      renderView({ preserveScroll: true });
+      $('#view').querySelector('[data-stats-source]')?.focus({ preventScroll: true });
+      return;
+    }
     if (event.target.id === 'fullSeek') {
       const duration = state.player.duration || 0;
       player.seek((Number(event.target.value) / 1000) * duration);
       seekDragging = false;
+    }
+    if (event.target.id === 'fullVolume') {
+      fullVolumeDragging = false;
+      player.setVolume(Number(event.target.value), true);
     }
   });
 }
@@ -5237,9 +8484,19 @@ function bindEvents() {
       renderView({ preserveScroll: true });
     }
   });
-  on('settings:changed', () => {
-    if (state.route.name === 'settings') {
-      // Settings inputs already reflect their state; avoid rebuilding while dragging.
+  on('settings:changed', (patch = {}) => {
+    fullBg.syncSettings();
+    kawarpPreview.syncPreview();
+    applyLyricSettings();
+    applyMotionSettings();
+    applyInterfaceSettings();
+    patchExpandedSettingsUi();
+    if (patch && 'lyricsAutoFollow' in patch && lyricAutoFollowEnabled()) {
+      // Turning auto-follow back on restores centering right away; the active
+      // highlight classes stay untouched when it is off.
+      resetLyricFollow();
+      lastActiveLyric = -2;
+      updateLyricHighlight();
     }
   });
   on('player:update', () => {
@@ -5250,29 +8507,46 @@ function bindEvents() {
   });
   on('player:track', () => {
     lastActiveLyric = -2;
+    resetFullCoverState();
+    resetLyricFollow();
     renderPlayerBar();
     renderPanel();
     renderFullPlayer();
     patchActiveTrack();
     patchDiscordPreview();
+    patchSettingsTrackLabels();
+    kawarpPreview.setTrack(state.player.current);
     player.prefetchUpcoming();
   });
-  on('player:time', ({ time, duration }) => {
-    updateProgress(time, duration);
+  on('player:time', ({ time, duration, buffered }) => {
+    updateProgress(time, duration, buffered);
     updateLyricHighlight();
     patchDiscordPreviewProgress(time, duration);
   });
-  on('player:volume', () => renderPlayerBar());
+  on('player:volume', () => {
+    renderPlayerBar();
+    patchFullVolumeUi();
+  });
   on('queue:update', () => {
     if (state.player.panelTab === 'queue') renderPanel();
+    if (state.player.fullOpen && fullPlayerTab() === 'queue') {
+      renderFullPlayerPanel({ preserveScroll: true });
+    }
+    if (state.player.fullOpen) patchFullPlayerTabs();
     player.prefetchUpcoming();
   });
   on('lyrics:update', () => {
+    resetLyricFollow();
     if (state.player.panelTab === 'lyrics') renderPanel();
     patchFullPlayerLyrics();
+    syncNoLyricsCentered();
   });
   on('related:update', () => {
     if (state.player.panelTab === 'related') renderPanel();
+    if (state.player.fullOpen && fullPlayerTab() === 'related') {
+      renderFullPlayerPanel({ preserveScroll: true });
+    }
+    if (state.player.fullOpen) patchFullPlayerTabs();
   });
   on('panel:update', () => {
     renderPanel();
@@ -5291,9 +8565,20 @@ function bindEvents() {
     if (!updateDownloadRows(list || state.downloads)) renderView({ preserveScroll: true });
   });
   on('toast', (payload) => toast(payload.message, payload.kind, payload));
-  window.addEventListener('focus', syncOpenPlaylistOnFocus);
+  window.addEventListener('focus', () => {
+    syncOpenPlaylistOnFocus();
+    syncHomePicksOnFocus();
+  });
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) syncOpenPlaylistOnFocus();
+    if (document.hidden) return;
+    syncOpenPlaylistOnFocus();
+    syncHomePicksOnFocus();
+  });
+  window.addEventListener('resize', () => {
+    if (state.player.fullOpen) {
+      fitFullPlayerArt();
+      updateFullScrollbar();
+    }
   });
   window.addEventListener('online', () => {
     if (initialized) renderView({ preserveScroll: true });
@@ -5311,8 +8596,12 @@ async function init() {
   bindPlayerBar();
   bindKeyboard();
   bindViewEvents();
+  bindLyricFollow();
+  bindPanelScrollbar();
   bindMediaKeys();
   bindEvents();
+
+  const splashReady = views.initSplashTexts();
 
   const getVersion = window.desktop?.getVersion || window.desktop?.version;
   if (getVersion) {
@@ -5323,7 +8612,17 @@ async function init() {
     }
   }
 
-  await loadUpdater();
+  const brandVersion = $('#brandVersion');
+  if (brandVersion) brandVersion.textContent = `Version ${state.version}`;
+
+  // Updater and Discord snapshots are independent of account/library data, so
+  // start those requests alongside the account load. Account status still
+  // applies before the library to keep sign-in/out resets in their original
+  // order.
+  const updaterReady = loadUpdater();
+  const discordReady = loadDiscord().catch((error) => {
+    console.warn('[discord] Could not load Discord status:', error.message);
+  });
 
   try {
     await loadAccount();
@@ -5337,11 +8636,7 @@ async function init() {
     toast(error.message || 'Could not load your library', 'error');
   }
 
-  try {
-    await loadDiscord();
-  } catch (error) {
-    console.warn('[discord] Could not load Discord status:', error.message);
-  }
+  await Promise.all([updaterReady, discordReady]);
 
   // Paint the sidebar from the last account playlist snapshot before the live
   // request starts. The live fetch below refreshes it in the background and
@@ -5352,6 +8647,10 @@ async function init() {
 
   state.player.panelOpen = state.settings.lyricsPanel !== false;
   player.initPlayer();
+  applyLyricSettings();
+  applyMotionSettings();
+  applyInterfaceSettings();
+  await splashReady;
   renderAll();
   if (state.account.signedIn) {
     refreshAccountPlaylists({ force: true }).catch(() => {});

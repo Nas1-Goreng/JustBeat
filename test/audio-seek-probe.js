@@ -1,23 +1,59 @@
 'use strict';
 
 // Throwaway CDP probe: plays a cached track through the real <audio> element,
-// seeks, and checks the server reports a cache hit.
+// seeks, and checks the server reports a cache hit. The track is a generated
+// PCM WAV seeded into a throwaway profile's audio-cache, so no network, yt-dlp
+// or real user profile cache is touched.
 
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
 const electron = path.join(__dirname, '..', 'node_modules', 'electron', 'dist', 'electron.exe');
 const appDir = path.join(__dirname, '..');
-const port = 9334;
-const videoId = process.env.PROBE_VIDEO_ID || 'TfOsGnWy8qA';
+const port = Number(process.env.JB_PROBE_PORT || 9334);
+const videoId = 'probeaudio1';
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'jb-audio-seek-'));
+const cacheDir = path.join(profile, 'audio-cache');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const child = spawn(electron, [appDir, `--remote-debugging-port=${port}`], {
-  cwd: appDir,
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
+function makeWav(seconds, sampleRate = 8000, frequency = 440) {
+  const samples = Math.floor(seconds * sampleRate);
+  const dataSize = samples * 2;
+  const buffer = Buffer.alloc(44 + dataSize);
+  buffer.write('RIFF', 0);
+  buffer.writeUInt32LE(36 + dataSize, 4);
+  buffer.write('WAVE', 8);
+  buffer.write('fmt ', 12);
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(1, 22);
+  buffer.writeUInt32LE(sampleRate, 24);
+  buffer.writeUInt32LE(sampleRate * 2, 28);
+  buffer.writeUInt16LE(2, 32);
+  buffer.writeUInt16LE(16, 34);
+  buffer.write('data', 36);
+  buffer.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < samples; i += 1) {
+    const value = Math.round(Math.sin((2 * Math.PI * frequency * i) / sampleRate) * 3276);
+    buffer.writeInt16LE(value, 44 + i * 2);
+  }
+  return buffer;
+}
+
+fs.mkdirSync(cacheDir, { recursive: true });
+fs.writeFileSync(path.join(cacheDir, `${videoId}_high.wav`), makeWav(12));
+
+const child = spawn(
+  electron,
+  ['.', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`],
+  {
+    cwd: appDir,
+    env: { ...process.env, APPDATA: profile },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }
+);
 let stderr = '';
 child.stderr.on('data', (chunk) => {
   stderr += chunk.toString();
@@ -40,6 +76,7 @@ async function target() {
 }
 
 async function main() {
+  console.log('profile:', profile);
   const page = await target();
   const ws = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
@@ -86,19 +123,25 @@ async function main() {
 
   await send('Runtime.enable');
   await send('Network.enable');
-  const ready = await evaluate(`new Promise((resolve) => {
-    const started = Date.now();
-    const timer = setInterval(() => {
-      if (window.desktop && document.querySelector('#audio')) {
-        clearInterval(timer);
-        resolve(true);
-      } else if (Date.now() - started > 30000) {
-        clearInterval(timer);
-        resolve(false);
-      }
-    }, 200);
-  })`);
+  await send('Page.enable');
+  let ready = false;
+  for (let i = 0; i < 120 && !ready; i += 1) {
+    try {
+      ready = await evaluate(`(async () => {
+        try {
+          await import('/js/state.js');
+          return Boolean(window.desktop && document.querySelector('#audio'));
+        } catch {
+          return false;
+        }
+      })()`);
+    } catch {
+      // The page may still be navigating or loading modules.
+    }
+    if (!ready) await sleep(250);
+  }
   if (!ready) throw new Error('App UI did not become ready');
+  await sleep(300);
 
   const loaded = await evaluate(`new Promise((resolve) => {
     const audio = document.querySelector('#audio');
@@ -116,10 +159,17 @@ async function main() {
     setTimeout(() => done({ ok: false, error: 'timeout' }), 20000);
   })`);
   console.log('loaded:', JSON.stringify(loaded));
-  if (!loaded.ok) throw new Error('Audio did not load from cache');
+  if (!loaded.ok || !Number.isFinite(loaded.duration) || loaded.duration <= 5) {
+    throw new Error('Seeded cached audio did not load');
+  }
 
+  const targets = [
+    Math.max(1, Math.floor(loaded.duration * 0.6)),
+    1,
+    Math.max(1, Math.floor(loaded.duration - 2)),
+  ];
   const seeks = [];
-  for (const target of [120, 5, Math.max(1, Math.floor(loaded.duration - 10))]) {
+  for (const target of targets) {
     const result = await evaluate(`new Promise((resolve) => {
       const audio = document.querySelector('#audio');
       const onSeek = () => {
@@ -144,9 +194,28 @@ async function main() {
   if (seeks.some((entry) => !entry.ok || entry.error)) {
     throw new Error('A seek failed');
   }
+  if (stats.audio?.dir !== cacheDir || stats.audio?.count !== 1) {
+    throw new Error('Expected the seeded profile audio cache to serve the track');
+  }
   await evaluate(`document.querySelector('#audio').pause()`);
   ws.close();
   console.log('audio seek probe: all checks passed');
+}
+
+function killTree() {
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+    } else {
+      child.kill();
+    }
+  } catch {
+    try {
+      child.kill();
+    } catch {
+      // Already gone.
+    }
+  }
 }
 
 main()
@@ -156,10 +225,11 @@ main()
     process.exitCode = 1;
   })
   .finally(async () => {
+    killTree();
+    await sleep(1200);
     try {
-      child.kill();
+      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 });
     } catch {
-      // Already gone.
+      // Best effort.
     }
-    await sleep(800);
   });

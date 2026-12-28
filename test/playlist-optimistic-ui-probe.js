@@ -73,17 +73,35 @@ function connect(page) {
       pending.set(id, { resolve, reject });
       ws.send(JSON.stringify({ id, method, params }));
     });
-  const evaluate = async (expression, { awaitPromise = true } = {}) => {
-    const result = await send('Runtime.evaluate', {
-      expression,
-      awaitPromise,
-      returnByValue: true,
-      userGesture: true,
-    });
-    if (result.exceptionDetails) {
-      throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+  const evaluate = async (expression, { awaitPromise = true } = {}, retries = 6) => {
+    for (let attempt = 0; attempt < retries; attempt += 1) {
+      try {
+        const result = await send('Runtime.evaluate', {
+          expression,
+          awaitPromise,
+          returnByValue: true,
+          userGesture: true,
+        });
+        if (result.exceptionDetails) {
+          throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+        }
+        return result.result.value;
+      } catch (error) {
+        // Fast startup can expose the page target before the document commits;
+        // retry transient context replacement during the initial navigation.
+        if (
+          attempt < retries - 1 &&
+          /Execution context was destroyed|Cannot find context|Inspected target navigated|Failed to resolve module specifier/i.test(
+            error.message
+          )
+        ) {
+          await sleep(500);
+          continue;
+        }
+        throw error;
+      }
     }
-    return result.result.value;
+    return undefined;
   };
   return { ws, ready, send, evaluate };
 }

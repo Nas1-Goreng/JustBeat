@@ -73,17 +73,35 @@ function connect(page) {
       pending.set(id, { resolve, reject });
       ws.send(JSON.stringify({ id, method, params }));
     });
-  const evaluate = async (expression, { awaitPromise = true } = {}) => {
-    const result = await send('Runtime.evaluate', {
-      expression,
-      awaitPromise,
-      returnByValue: true,
-      userGesture: true,
-    });
-    if (result.exceptionDetails) {
-      throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+  const evaluate = async (expression, { awaitPromise = true } = {}, retries = 6) => {
+    for (let attempt = 0; attempt < retries; attempt += 1) {
+      try {
+        const result = await send('Runtime.evaluate', {
+          expression,
+          awaitPromise,
+          returnByValue: true,
+          userGesture: true,
+        });
+        if (result.exceptionDetails) {
+          throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+        }
+        return result.result.value;
+      } catch (error) {
+        // Fast startup can expose the page target before the document commits;
+        // retry transient context replacement during the initial navigation.
+        if (
+          attempt < retries - 1 &&
+          /Execution context was destroyed|Cannot find context|Inspected target navigated|Failed to resolve module specifier/i.test(
+            error.message
+          )
+        ) {
+          await sleep(500);
+          continue;
+        }
+        throw error;
+      }
     }
-    return result.result.value;
+    return undefined;
   };
   return { ws, ready, send, evaluate };
 }
@@ -129,6 +147,21 @@ async function main() {
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const { state } = await import('/js/state.js');
     const app = await import('/js/app.js');
+    const openAccount = async () => {
+      if (
+        state.route.name === 'settings' &&
+        state.route.params?.page === 'account' &&
+        document.querySelector('#view .settings-detail .account-card')
+      ) {
+        await sleep(200);
+        return;
+      }
+      document.querySelector('.nav-item[data-nav="settings"]').click();
+      for (let i = 0; i < 60 && !document.querySelector('#view .settings-account-banner [data-page="account"]'); i += 1) await sleep(50);
+      document.querySelector('#view .settings-account-banner [data-page="account"]')?.click();
+      for (let i = 0; i < 60 && !document.querySelector('#view .settings-detail .account-card'); i += 1) await sleep(50);
+      await sleep(250);
+    };
     const realFetch = window.fetch.bind(window);
     const calls = { home: 0, playlists: 0 };
     window.fetch = (url, options) => {
@@ -174,8 +207,7 @@ async function main() {
     state.accountPlaylistsError = '';
     state.home = { greeting: 'Cached anonymous', quickPicks: [], shelves: [], jumpBack: [] };
 
-    document.querySelector('.nav-item[data-nav="settings"]').click();
-    await sleep(600);
+    await openAccount();
     const cachedBefore = state.home !== null && state.route.name === 'settings';
 
     await app.afterAccountChange();
@@ -200,8 +232,7 @@ async function main() {
 
     state.settings.useLoginForBrowse = false;
     state.account.useLoginForBrowse = true;
-    document.querySelector('.nav-item[data-nav="settings"]').click();
-    await sleep(600);
+    await openAccount();
     const offToggle = document.querySelector(
       '[data-action="toggle-setting"][data-key="useLoginForBrowse"]'
     );
@@ -235,8 +266,7 @@ async function main() {
     await sleep(800);
     const shelfAfterOff = Boolean(document.querySelector('.account-shelf'));
 
-    document.querySelector('.nav-item[data-nav="settings"]').click();
-    await sleep(500);
+    await openAccount();
     document.querySelector(toggleSelector)?.click();
     await sleep(700);
     const clickedOn = {

@@ -1,7 +1,9 @@
 'use strict';
 
-// Throwaway CDP probe: launches the real app with a temp APPDATA, plays a
-// home card, and checks that /api/cache reports a stored song.
+// Throwaway CDP probe: launches the real app with a temp profile, plays a
+// home card, and checks that /api/cache reports a stored song. The profile must
+// be redirected with --user-data-dir as well as APPDATA: Electron on Windows
+// resolves app.getPath('userData') from the OS, not the APPDATA env var.
 
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -14,7 +16,7 @@ const appData = fs.mkdtempSync(path.join(os.tmpdir(), 'at-appdata-'));
 const port = 9333;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const child = spawn(electron, [appDir, `--remote-debugging-port=${port}`], {
+const child = spawn(electron, [appDir, `--remote-debugging-port=${port}`, `--user-data-dir=${appData}`], {
   cwd: appDir,
   env: { ...process.env, APPDATA: appData },
   stdio: ['ignore', 'pipe', 'pipe'],
@@ -132,12 +134,16 @@ async function main() {
   console.log('cache after:', JSON.stringify(stats.audio));
 
   const settings = await evaluate(`(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     document.querySelector('.nav-item[data-nav="settings"]')?.click();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    for (let i = 0; i < 60 && !document.querySelector('#view .settings-launch-card[data-page="storage"]'); i += 1) await wait(50);
+    document.querySelector('#view .settings-launch-card[data-page="storage"]')?.click();
+    for (let i = 0; i < 60 && !document.querySelector('#audioCacheUsage'); i += 1) await wait(50);
+    await wait(400);
     return {
       usage: document.querySelector('#audioCacheUsage')?.textContent || '',
       select: document.querySelector('[data-key="songCacheLimit"]')?.value || '',
-      row: document.querySelector('#audioCacheUsage')?.closest('.setting-row')?.innerText || '',
+      row: document.querySelector('#audioCacheUsage')?.closest('.cache-row')?.innerText || '',
     };
   })()`);
   console.log('settings:', JSON.stringify(settings));

@@ -71,17 +71,35 @@ function connect(page) {
       pending.set(id, { resolve, reject });
       ws.send(JSON.stringify({ id, method, params }));
     });
-  const evaluate = async (expression, { awaitPromise = true } = {}) => {
-    const result = await send('Runtime.evaluate', {
-      expression,
-      awaitPromise,
-      returnByValue: true,
-      userGesture: true,
-    });
-    if (result.exceptionDetails) {
-      throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+  const evaluate = async (expression, { awaitPromise = true } = {}, retries = 6) => {
+    for (let attempt = 0; attempt < retries; attempt += 1) {
+      try {
+        const result = await send('Runtime.evaluate', {
+          expression,
+          awaitPromise,
+          returnByValue: true,
+          userGesture: true,
+        });
+        if (result.exceptionDetails) {
+          throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+        }
+        return result.result.value;
+      } catch (error) {
+        // Fast startup can expose the page target before the document commits;
+        // retry transient context replacement during the initial navigation.
+        if (
+          attempt < retries - 1 &&
+          /Execution context was destroyed|Cannot find context|Inspected target navigated|Failed to resolve module specifier/i.test(
+            error.message
+          )
+        ) {
+          await sleep(500);
+          continue;
+        }
+        throw error;
+      }
     }
-    return result.result.value;
+    return undefined;
   };
   return { ws, ready, send, evaluate };
 }
@@ -117,11 +135,15 @@ async function main() {
   console.log('account status:', JSON.stringify(status.status));
 
   const settings = await cdp.evaluate(`(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     document.querySelector('.nav-item[data-nav="settings"]').click();
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    for (let i = 0; i < 60 && !document.querySelector('#view .settings-account-banner [data-page="account"]'); i += 1) await wait(50);
+    document.querySelector('#view .settings-account-banner [data-page="account"]')?.click();
+    for (let i = 0; i < 60 && !document.querySelector('#view .settings-detail .account-card'); i += 1) await wait(50);
+    await wait(300);
     return {
-      card: document.querySelector('.account-card')?.textContent || '',
-      signIn: Boolean(document.querySelector('[data-action="account-sign-in"]')),
+      card: document.querySelector('#view .settings-detail .account-card')?.textContent || '',
+      signIn: Boolean(document.querySelector('#view [data-action="account-sign-in"]')),
       remoteTab: Boolean(document.querySelector('[data-tab="remote-history"]')),
     };
   })()`);
@@ -170,10 +192,14 @@ async function main() {
   console.log('login cancel: clean, no account.bin');
 
   const ui = await cdp.evaluate(`(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     document.querySelector('.nav-item[data-nav="settings"]').click();
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    for (let i = 0; i < 60 && !document.querySelector('#view .settings-account-banner [data-page="account"]'); i += 1) await wait(50);
+    document.querySelector('#view .settings-account-banner [data-page="account"]')?.click();
+    for (let i = 0; i < 60 && !document.querySelector('#view .settings-detail .account-card'); i += 1) await wait(50);
+    await wait(300);
     return {
-      signIn: Boolean(document.querySelector('[data-action="account-sign-in"]')),
+      signIn: Boolean(document.querySelector('#view [data-action="account-sign-in"]')),
       remoteTab: Boolean(document.querySelector('[data-tab="remote-history"]')),
     };
   })()`);
@@ -227,15 +253,19 @@ async function main() {
     state.accountHistoryState = 'available';
     state.home = { greeting: 'Probe', quickPicks: [], shelves: [], jumpBack: [] };
 
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     document.querySelector('.nav-item[data-nav="settings"]').click();
-    await new Promise((resolve) => setTimeout(resolve, 700));
-    const settingsText = document.querySelector('.account-card')?.textContent || '';
+    for (let i = 0; i < 60 && !document.querySelector('#view .settings-account-banner [data-page="account"]'); i += 1) await wait(50);
+    document.querySelector('#view .settings-account-banner [data-page="account"]')?.click();
+    for (let i = 0; i < 60 && !document.querySelector('#view .settings-detail .account-card'); i += 1) await wait(50);
+    await wait(300);
+    const settingsText = document.querySelector('#view .settings-detail .account-card')?.textContent || '';
     const settings = {
       name: settingsText.includes('Probe Account'),
       email: settingsText.includes('probe@example.com'),
       handle: settingsText.includes('@probe'),
-      signOut: Boolean(document.querySelector('[data-action="account-sign-out"]')),
-      switch: Boolean(document.querySelector('[data-action="account-switch"]')),
+      signOut: Boolean(document.querySelector('#view [data-action="account-sign-out"]')),
+      switch: Boolean(document.querySelector('#view [data-action="account-switch"]')),
       toggle: document.querySelector('[data-key="useLoginForBrowse"]')?.classList.contains('on') || false,
       hint: settingsText.includes('premium-only albums'),
     };

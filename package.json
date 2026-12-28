@@ -1,7 +1,7 @@
 {
   "name": "justbeat-desktop",
   "productName": "Just Beat",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Just Beat for Windows - a desktop YouTube Music player.",
   "main": "main.js",
   "author": "Just Beat",
@@ -11,9 +11,10 @@
     "start": "electron .",
     "build:win": "electron-builder --win --publish never",
     "release:win": "electron-builder --win --publish always",
-    "pack": "electron-packager . \"Just Beat\" --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=build/icon.ico --extra-resource=tools/yt-dlp.exe --app-version=1.0.4 --ignore=\"^/test$\" --ignore=\"^/probe\" --ignore=\"^/tools$\" --ignore=\"^/dist$\""
+    "pack": "electron-packager . \"Just Beat\" --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=build/icon.ico --extra-resource=tools/yt-dlp.exe --app-version=1.0.5 --ignore=\"^/test$\" --ignore=\"^/probe\" --ignore=\"^/tools$\" --ignore=\"^/dist$\""
   },
   "dependencies": {
+    "@kawarp/core": "^1.4.0",
     "@xhayper/discord-rpc": "^1.5.1",
     "electron-updater": "^6.8.11",
     "express": "^5.1.0",
@@ -28,6 +29,9 @@
   "build": {
     "appId": "io.github.nas1goreng.justbeat",
     "productName": "Just Beat",
+    "electronLanguages": [
+      "en-US"
+    ],
     "artifactName": "Just-Beat-Setup-${version}.${ext}",
     "directories": {
       "output": "dist",
@@ -39,7 +43,11 @@
       "server.js",
       "lib/**/*",
       "renderer/**/*",
-      "package.json"
+      "package.json",
+      "!**/*.map",
+      "!node_modules/youtubei.js/bundle/**",
+      "!renderer/js/icons.coolicons.js",
+      "!renderer/js/icons.legacy.js"
     ],
     "extraResources": [
       {

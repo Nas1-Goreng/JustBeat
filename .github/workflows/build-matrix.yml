@@ -1,0 +1,84 @@
+# Test-only multi-platform build matrix.
+# Builds unsigned Windows, macOS and Linux artifacts and uploads them as
+# workflow artifacts. This workflow never publishes releases, uses no
+# publishing credentials/tokens and is not triggered by tags or releases.
+# The repository root is this app directory (desktop-app is the repo root),
+# so every command runs from the checkout root.
+name: Build matrix (test only)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Windows: unsigned NSIS installer. Code signing needs a certificate;
+      # unsigned builds work but show the SmartScreen warning on other PCs.
+      - name: Build Windows artifacts (unsigned, no publish)
+        if: matrix.os == 'windows-latest'
+        run: npx electron-builder --win --publish never
+
+      # macOS: unsigned artifacts. Clean user installs require a Developer ID
+      # certificate and notarization; that signing step needs future secrets
+      # and is not implemented yet.
+      # Bundled yt-dlp is currently Windows-only (tools/yt-dlp.exe). macOS
+      # packaging will need the matching yt-dlp binary; ytdlpBinaryName() in
+      # lib/ytdlp.js already maps darwin to yt-dlp_macos.
+      - name: Build macOS artifacts (unsigned, no publish)
+        if: matrix.os == 'macos-latest'
+        run: npx electron-builder --mac --publish never
+
+      # Linux: unsigned artifacts. Linux auto-update needs latest-linux.yml
+      # and the AppImage update flow; this test-only workflow does not publish.
+      # Bundled yt-dlp is currently Windows-only (tools/yt-dlp.exe). Linux
+      # packaging will need the matching yt-dlp binary; ytdlpBinaryName() in
+      # lib/ytdlp.js already maps linux to yt-dlp.
+      - name: Build Linux artifacts (unsigned, no publish)
+        if: matrix.os == 'ubuntu-latest'
+        run: npx electron-builder --linux --publish never
+
+      # Upload only final artifacts, never the unpacked app folder. Includes
+      # installers/packages, blockmaps and any update manifests (latest*.yml)
+      # produced for the current platform.
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: just-beat-${{ runner.os }}-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            dist/*.exe
+            dist/*.dmg
+            dist/*.pkg
+            dist/*.zip
+            dist/*.AppImage
+            dist/*.snap
+            dist/*.deb
+            dist/*.rpm
+            dist/*.blockmap
+            dist/latest*.yml

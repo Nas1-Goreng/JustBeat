@@ -1,0 +1,132 @@
+{
+  "allTime": [
+    "oh, you're back",
+    "yes, that song again",
+    "100 songs in the queue, gonna replay one",
+    "headphones in, problems later",
+    "shuffle isn't random, it hates you personally",
+    "volume up, thoughts down",
+    "press play and pretend you're busy",
+    "Hello",
+    ":P",
+    ":)",
+    ":3",
+    ">:D",
+    "o_o",
+    "what sup",
+    "Its time to drink water",
+    "hungry man think of food",
+    "yo",
+    "search something",
+    "beep boop",
+    "meow",
+    "who let you cook",
+    "sit up straight",
+    "blink. you forgot to blink",
+    "this text is doing its best",
+    "no thoughts, just beat",
+    "hey, you. yes, you. the one reading this. go play a song",
+    "xD",
+    "what's up, music lover?",
+    "listen to the beat",
+    "can you feel the rhythm?",
+    "how's your day going?",
+    "What is that melody?",
+    "go touch some grass",
+    "So. Many. Songs.",
+    "same song? again?",
+    "you should be doing something else",
+    "Shuffle is a lie",
+    "The same song again, huh?",
+    "Thes same song again? really?",
+    "The same song, The same Playlist, The same you",
+    "Be Thankful for what you have and not what you don't have",
+    "Music is the strongest form of magic",
+    "live your life with music",
+    "You Again?"
+  ],
+  "morning": [
+    "you're up? suspicious",
+    "coffee first, or bangers first?",
+    "alarm song ruined another good track?",
+    "good morning to everyone except the snooze button",
+    "breakfast?"
+  ],
+  "afternoon": [
+    "it's hot. play something cold",
+    "pretending to work? same",
+    "nap or playlist. choose wisely",
+    "es teh and a good song",
+    "too hot to skip",
+    "almost done?"
+  ],
+  "evening": [
+    "you survived today. nice",
+    "time to stare out a window dramatically",
+    "close the laptop. ok, after this song",
+    "what's for dinner?",
+    "go touch some sunset",
+    "homework can see you"
+  ],
+  "lateNight": [
+    "sad songs hit different rn, careful",
+    "don't text them. play another song",
+    "\"i'll sleep after this one\" -someone",
+    "overthinking has a soundtrack now",
+    "psst. your pillow misses you",
+    "the fridge is calling",
+    "feeling existential?",
+    "late night thoughts, early morning regrets",
+    "You may not rest now, there are monsters nearby."
+  ],
+  "hourGated": [
+    {
+      "hours": [0, 1],
+      "texts": ["technically it's tomorrow", "new day, same playlist", "midnight snack soundtrack"]
+    },
+    {
+      "hours": [2, 3],
+      "texts": ["bro. go to sleep", "even the algorithm is tired", "why are we here", "the ceiling isn't that interesting"]
+    },
+    {
+      "hours": [4],
+      "texts": ["are you up early or up late?", "What time is it?", "the roosters are warming up"]
+    },
+    {
+      "hours": [5, 6],
+      "texts": ["coffee is a good idea"]
+    },
+    {
+      "hours": [7, 8],
+      "texts": ["good morning", "rise and shine"]
+    },
+    {
+      "hours": [9, 10],
+      "texts": ["look busy", "second coffee"]
+    },
+    {
+      "hours": [11, 12, 13, 14],
+      "texts": ["eat something. the song can wait", "eat something before the next song", "play something fun"]
+    },
+    {
+      "hours": [15, 16],
+      "texts": ["snack o'clock", "so close to being free", "almost done. almost"]
+    },
+    {
+      "hours": [17, 18],
+      "texts": ["go see some sunset", "go take a shower"]
+    },
+    {
+      "hours": [19, 20],
+      "texts": ["that task can wait. can it?"]
+    },
+    {
+      "hours": [21, 22],
+      "texts": ["\"i'll sleep early tonight\" -someone", "charge your phone", "one more playlist won't hurt"]
+    },
+    {
+      "hours": [23],
+      "texts": ["last song. for real this time"]
+    }
+  ]
+}

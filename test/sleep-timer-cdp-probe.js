@@ -101,6 +101,10 @@ function assert(label, ok, detail = '') {
   await cdp.ready();
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
+  await cdp.send('Page.bringToFront').catch(() => {});
+  // Timer/overlay transitions need frames even when the OS foreground is on
+  // another window while the probe runs.
+  await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
   // Start from a clean module state so remembered sleep config does not leak
   // between probe runs.
   await cdp.send('Page.navigate', { url: target.url });
@@ -703,6 +707,232 @@ function assert(label, ok, detail = '') {
     pausedNow.logs.some((line) => /^\[SleepTimer\] Fading volume step: \d\.\d{2}$/.test(line)) &&
       pausedNow.logs.includes('[SleepTimer] Fade complete. Restoring volume.'),
     pausedNow.logs.join(' | ')
+  );
+
+  console.log('--- Phase A: sleep timer defaults ---');
+  const phaseADefaults = JSON.parse(
+    await cdp.evaluate(`(async () => {
+      const state = await import('/js/state.js');
+      const st = await import('/js/sleep-timer.js');
+      st.cancelSleepTimer();
+      const patch = {
+        sleepDefaultFadeSeconds: 15,
+        sleepDefaultAction: 'shutdown',
+        sleepDefaultWaitTrackEnd: false,
+        sleepDefaultCountSkipped: false,
+      };
+      const res = await fetch('/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      Object.assign(state.state.settings, patch);
+      state.emit('settings:changed', patch);
+      window.__phaseaPatches = 0;
+      window.__phaseaFetch = window.fetch;
+      window.fetch = (...args) => {
+        const url = String(args[0]);
+        const method = String(args[1]?.method || 'GET').toUpperCase();
+        if (url.includes('/api/settings') && method === 'PATCH') window.__phaseaPatches += 1;
+        return window.__phaseaFetch(...args);
+      };
+      document.querySelector('#pbSleep').click();
+      await new Promise((r) => setTimeout(r, 250));
+      const form = document.querySelector('#sleepTimerForm');
+      const openState = {
+        status: res.status,
+        fade: form.querySelector('#sleepFadeSeconds').value,
+        wait: form.querySelector('#sleepWait').checked,
+        fadeOn: form.querySelector('#sleepFade').checked,
+        action: form.querySelector('input[name="sleepAction"]:checked')?.value,
+        countSkipped: form.querySelector('#sleepCount').checked,
+        start: form.querySelector('.sleep-start-label').textContent,
+        warning: !form.querySelector('#sleepPowerWarning').classList.contains('hidden'),
+      };
+      // Edit the modal only: no settings PATCH may be issued.
+      form.querySelector('input[name="sleepAction"][value="pause"]').click();
+      form.querySelector('#sleepFadeSeconds').value = '7';
+      form.querySelector('#sleepFadeSeconds').dispatchEvent(new Event('input', { bubbles: true }));
+      form.querySelector('#sleepWait').click();
+      form.querySelector('#sleepCount').click();
+      form.querySelector('input[name="sleepMode"][value="tracks"]').click();
+      await new Promise((r) => setTimeout(r, 250));
+      const edited = {
+        patches: window.__phaseaPatches,
+        wait: form.querySelector('#sleepWait').checked,
+        countSkipped: form.querySelector('#sleepCount').checked,
+        fade: form.querySelector('#sleepFadeSeconds').value,
+        action: form.querySelector('input[name="sleepAction"]:checked')?.value,
+      };
+      // Start a Pause timer from the edited form (Tracks mode needs a track).
+      form.querySelector('input[name="sleepMode"][value="time"]').click();
+      form.querySelector('#sleepMinutes').value = '12';
+      form.querySelector('#sleepMinutes').dispatchEvent(new Event('input', { bubbles: true }));
+      form.querySelector('#sleepStartBtn').click();
+      await new Promise((r) => setTimeout(r, 250));
+      const snap = st.getSleepSnapshot();
+      const cfg = st.getSleepConfig();
+      return JSON.stringify({
+        openState,
+        edited,
+        started: {
+          active: snap.active,
+          action: snap.action,
+          mode: cfg.mode,
+          minutes: cfg.minutes,
+          fadeOutSeconds: cfg.fadeOutSeconds,
+          waitForTrackEnd: cfg.waitForTrackEnd,
+          countSkipped: cfg.countSkipped,
+          patches: window.__phaseaPatches,
+        },
+      });
+    })()`)
+  );
+  console.log('phaseA defaults', phaseADefaults);
+  assert(
+    'inactive modal initializes from Settings sleep defaults',
+    phaseADefaults.openState.fade === '15' &&
+      phaseADefaults.openState.wait === false &&
+      phaseADefaults.openState.fadeOn === true &&
+      phaseADefaults.openState.action === 'shutdown' &&
+      phaseADefaults.openState.countSkipped === false &&
+      phaseADefaults.openState.start === 'Hold to start' &&
+      phaseADefaults.openState.warning === true,
+    JSON.stringify(phaseADefaults.openState)
+  );
+  assert(
+    'editing the modal never PATCHes settings',
+    phaseADefaults.edited.patches === 0 &&
+      phaseADefaults.edited.wait === true &&
+      phaseADefaults.edited.countSkipped === true &&
+      phaseADefaults.edited.fade === '7' &&
+      phaseADefaults.edited.action === 'pause',
+    JSON.stringify(phaseADefaults.edited)
+  );
+  assert(
+    'timer starts from the edited modal values',
+    phaseADefaults.started.active === true &&
+      phaseADefaults.started.action === 'pause' &&
+      phaseADefaults.started.minutes === 12 &&
+      phaseADefaults.started.fadeOutSeconds === 7 &&
+      phaseADefaults.started.waitForTrackEnd === true &&
+      phaseADefaults.started.countSkipped === true &&
+      phaseADefaults.started.patches === 0,
+    JSON.stringify(phaseADefaults.started)
+  );
+  const preserved = JSON.parse(
+    await cdp.evaluate(`(async () => {
+      const state = await import('/js/state.js');
+      const st = await import('/js/sleep-timer.js');
+      const patch = {
+        sleepDefaultFadeSeconds: 18,
+        sleepDefaultAction: 'sleep',
+        sleepDefaultWaitTrackEnd: true,
+        sleepDefaultCountSkipped: true,
+      };
+      await fetch('/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      Object.assign(state.state.settings, patch);
+      state.emit('settings:changed', patch);
+      window.__phaseaPatches = 0; // ignore this deliberate settings save
+      await new Promise((r) => setTimeout(r, 250));
+      const snap = st.getSleepSnapshot();
+      const cfg = st.getSleepConfig();
+      document.querySelector('#pbSleep').click();
+      await new Promise((r) => setTimeout(r, 250));
+      const form = document.querySelector('#sleepTimerForm');
+      const modal = {
+        hasActive: Boolean(form.querySelector('.sleep-active [data-modal="sleep-stop"]')),
+        fade: form.querySelector('#sleepFadeSeconds').value,
+        action: form.querySelector('input[name="sleepAction"]:checked')?.value,
+        minutes: form.querySelector('#sleepMinutes').value,
+        wait: form.querySelector('#sleepWait').checked,
+      };
+      form.querySelector('[data-modal="sleep-stop"]').click();
+      await new Promise((r) => setTimeout(r, 250));
+      return JSON.stringify({
+        activeConfig: {
+          active: snap.active,
+          action: snap.action,
+          minutes: cfg.minutes,
+          fadeOutSeconds: cfg.fadeOutSeconds,
+        },
+        settings: {
+          fade: state.state.settings.sleepDefaultFadeSeconds,
+          action: state.state.settings.sleepDefaultAction,
+        },
+        modal,
+        afterStop: st.getSleepSnapshot().active,
+        patches: window.__phaseaPatches,
+      });
+    })()`)
+  );
+  console.log('phaseA preserved', preserved);
+  assert(
+    'changing defaults never rewrites the active timer config',
+    preserved.activeConfig.active === true &&
+      preserved.activeConfig.action === 'pause' &&
+      preserved.activeConfig.minutes === 12 &&
+      preserved.activeConfig.fadeOutSeconds === 7 &&
+      preserved.settings.fade === 18 &&
+      preserved.settings.action === 'sleep',
+    JSON.stringify(preserved)
+  );
+  assert(
+    'reopening while active shows the session config and Stop',
+    preserved.modal.hasActive === true &&
+      preserved.modal.fade === '7' &&
+      preserved.modal.action === 'pause' &&
+      preserved.modal.minutes === '12',
+    JSON.stringify(preserved.modal)
+  );
+  assert('stop clears the active timer', preserved.afterStop === false && preserved.patches === 0);
+  const restoredDefaults = JSON.parse(
+    await cdp.evaluate(`(async () => {
+      const state = await import('/js/state.js');
+      const patch = {
+        sleepDefaultFadeSeconds: 10,
+        sleepDefaultAction: 'pause',
+        sleepDefaultWaitTrackEnd: true,
+        sleepDefaultCountSkipped: true,
+      };
+      await fetch('/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      Object.assign(state.state.settings, patch);
+      state.emit('settings:changed', patch);
+      window.fetch = window.__phaseaFetch;
+      delete window.__phaseaFetch;
+      delete window.__phaseaPatches;
+      document.querySelector('#pbSleep').click();
+      await new Promise((r) => setTimeout(r, 250));
+      const form = document.querySelector('#sleepTimerForm');
+      const fresh = {
+        fade: form.querySelector('#sleepFadeSeconds').value,
+        action: form.querySelector('input[name="sleepAction"]:checked')?.value,
+        wait: form.querySelector('#sleepWait').checked,
+        countSkipped: form.querySelector('#sleepCount').checked,
+        fadeOn: form.querySelector('#sleepFade').checked,
+      };
+      form.querySelector('[data-modal="cancel"]').click();
+      await new Promise((r) => setTimeout(r, 200));
+      return JSON.stringify(fresh);
+    })()`)
+  );
+  console.log('phaseA restored', restoredDefaults);
+  assert(
+    'restored defaults feed a fresh modal',
+    restoredDefaults.fade === '10' &&
+      restoredDefaults.action === 'pause' &&
+      restoredDefaults.wait === true &&
+      restoredDefaults.countSkipped === true &&
+      restoredDefaults.fadeOn === true,
+    JSON.stringify(restoredDefaults)
   );
 
   console.log('--- system power safety ---');

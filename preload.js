@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('desktop', {
   maximize: () => ipcRenderer.send('win:maximize'),
   close: () => ipcRenderer.send('win:close'),
   isMaximized: () => ipcRenderer.invoke('win:isMaximized'),
+  isFullScreen: () => ipcRenderer.invoke('win:isFullScreen'),
   chooseFolder: () => ipcRenderer.invoke('dialog:chooseFolder'),
   openPath: (target) => ipcRenderer.invoke('shell:openPath', target),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),

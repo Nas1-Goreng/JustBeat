@@ -54,6 +54,26 @@ export const state = {
     discordLargeTextSource: 'album',
     discordLargeImage: 'album',
     discordSmallImage: 'playpause',
+    kawarpReactive: true,
+    kawarpAnimationSpeed: 1,
+    kawarpBlurPasses: 8,
+    kawarpWarpIntensity: 0.65,
+    kawarpAudioReactivity: 0.6,
+    kawarpSaturation: 1.5,
+    lyricsAutoFollow: true,
+    lyricsFontSize: 'medium',
+    lyricsFontSizeCustom: null,
+    lyricsLineSpacing: 'normal',
+    lyricsLineSpacingCustom: null,
+    sleepDefaultFadeSeconds: 10,
+    sleepDefaultAction: 'pause',
+    sleepDefaultWaitTrackEnd: true,
+    sleepDefaultCountSkipped: true,
+    motionSpeed: 1,
+    downloadMaxConcurrent: 2,
+    sidebarWidth: 'normal',
+    showExplicitBadge: true,
+    showTrackNumbers: true,
   },
   account: {
     signedIn: false,
@@ -99,6 +119,10 @@ export const state = {
   savedAlbumIds: new Set(),
   savedArtistIds: new Set(),
   downloads: [],
+  // Last color sampled from the current track's artwork while dynamic accent
+  // is active. Kept separately so unrelated settings patches (volume, mute,
+  // EQ, playlists…) never re-apply the default accent over the album color.
+  currentAccent: null,
   cache: { image: null, audio: null, covers: null },
   route: { name: 'home', params: {} },
   navStack: [{ name: 'home', params: {} }],
@@ -145,6 +169,7 @@ export const state = {
     loading: false,
     time: 0,
     duration: 0,
+    buffered: 0,
     volume: 0.8,
     muted: false,
     shuffle: false,
@@ -156,10 +181,11 @@ export const state = {
     panelOpen: true,
     panelTab: 'lyrics',
     fullOpen: false,
+    fullTab: 'lyrics',
     context: null,
   },
   stats: { plays: 0, seconds: 0 },
-  version: '1.0.1',
+  version: '1.0.5',
   updater: {
     status: 'idle',
     currentVersion: '',
@@ -234,6 +260,7 @@ export async function loadLibrary() {
   state.stats = state.library.stats || { plays: 0, seconds: 0 };
   state.player.volume = Number(state.settings.volume ?? 0.8);
   state.player.muted = Boolean(state.settings.muted);
+  adoptSettingsSnapshot();
   applyTheme();
   emit('library:changed');
   return data;
@@ -371,6 +398,44 @@ function rememberArtistThumb(id, thumb) {
   }
 }
 
+// Generic artist artwork lookup shared by the Discord presence image and the
+// Listening stats artist cards/rows. Returns an already-cached thumbnail URL
+// (or '' for a cached miss) without starting a request.
+export function artistThumb(id) {
+  const key = String(id || '').trim();
+  return key ? artistThumbCache.get(key) || '' : '';
+}
+
+export function hasArtistThumb(id) {
+  const key = String(id || '').trim();
+  return Boolean(key) && artistThumbCache.has(key);
+}
+
+export function ensureArtistThumb(id) {
+  const key = String(id || '').trim();
+  if (!key) return Promise.resolve('');
+  if (artistThumbCache.has(key)) return Promise.resolve(artistThumbCache.get(key));
+  if (artistThumbInflight.has(key)) return artistThumbInflight.get(key);
+  const request = api
+    .get(`/api/artist/${encodeURIComponent(key)}`)
+    .then((data) => {
+      const thumb = String(data?.thumb || '').trim();
+      rememberArtistThumb(key, thumb);
+      return thumb;
+    })
+    .catch(() => {
+      // Cache the miss so a broken artist page cannot be retried on every
+      // render tick.
+      rememberArtistThumb(key, '');
+      return '';
+    })
+    .finally(() => {
+      artistThumbInflight.delete(key);
+    });
+  artistThumbInflight.set(key, request);
+  return request;
+}
+
 function discordArtistId(track) {
   const artist = Array.isArray(track?.artists)
     ? track.artists.find((entry) => entry && String(entry.id || '').trim())
@@ -379,33 +444,11 @@ function discordArtistId(track) {
 }
 
 export function discordArtistThumb(track) {
-  const id = discordArtistId(track);
-  return id ? artistThumbCache.get(id) || '' : '';
+  return artistThumb(discordArtistId(track));
 }
 
 export function ensureDiscordArtistThumb(track) {
-  const id = discordArtistId(track);
-  if (!id) return Promise.resolve('');
-  if (artistThumbCache.has(id)) return Promise.resolve(artistThumbCache.get(id));
-  if (artistThumbInflight.has(id)) return artistThumbInflight.get(id);
-  const request = api
-    .get(`/api/artist/${encodeURIComponent(id)}`)
-    .then((data) => {
-      const thumb = String(data?.thumb || '').trim();
-      rememberArtistThumb(id, thumb);
-      return thumb;
-    })
-    .catch(() => {
-      // Cache the miss so a broken artist page cannot be retried on every
-      // five-second presence tick.
-      rememberArtistThumb(id, '');
-      return '';
-    })
-    .finally(() => {
-      artistThumbInflight.delete(id);
-    });
-  artistThumbInflight.set(id, request);
-  return request;
+  return ensureArtistThumb(discordArtistId(track));
 }
 
 // The main process owns the Discord tokens and decides whether presence is on.
@@ -706,8 +749,19 @@ export async function switchAccount() {
 }
 
 export function applyTheme() {
-  if (state.settings.accent === 'custom') {
+  const accent = state.settings.accent;
+  if (accent === 'custom') {
     applyAccent(state.settings.customAccent || '#f2c46d', hexToRgb(state.settings.customAccent));
+  } else if (accent === 'dynamic') {
+    const current = state.player.current;
+    const cached = state.currentAccent;
+    const hasArtwork = Boolean(current && (current.displayThumb || current.thumb));
+    if (cached?.hex && cached.trackId === current?.id) {
+      applyAccent(cached.hex, cached.rgb);
+    } else if (!hasArtwork) {
+      // Fall back to amber only when there is no artwork to sample.
+      applyAccent('#f2c46d', '242, 196, 109');
+    }
   } else {
     applyAccent('#f2c46d', '242, 196, 109');
   }
@@ -1177,41 +1231,493 @@ export function toggleLike(track) {
   });
 }
 
-export function recordHistory(track) {
-  if (!isTrackId(track?.id)) return;
-  const filtered = state.library.history.filter((entry) => entry.id !== track.id);
-  filtered.unshift({ ...track, playedAt: Date.now() });
-  state.library.history = filtered.slice(0, 250);
-  state.stats.plays = (state.stats.plays || 0) + 1;
-  api.post('/api/history', { track }).catch(() => {});
+const HISTORY_LIMIT = 5000;
+const HISTORY_ENTRY_ID = /^[A-Za-z0-9_-]{6,64}$/;
+const HISTORY_SOURCES = new Set(['on_this_pc', 'offline_downloads', 'cached_streams', 'unknown']);
+// Registration POSTs and listenedSeconds PATCHes share one FIFO so a PATCH can
+// never overtake the POST that creates its entry. Failures are swallowed and
+// the next flush retries with the larger cumulative total.
+let historyWriteChain = Promise.resolve();
+
+function makeHistoryEntryId() {
+  try {
+    if (globalThis.crypto?.randomUUID) return `h_${globalThis.crypto.randomUUID()}`;
+  } catch {}
+  return `h_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+const HISTORY_TEXT_LIMIT = 300;
+const HISTORY_ID_LIMIT = 128;
+const HISTORY_THUMB_LIMIT = 2048;
+const HISTORY_ARTIST_LIMIT = 8;
+const HISTORY_DURATION_MAX = 86400;
+
+function historyText(value, limit = HISTORY_TEXT_LIMIT) {
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
+  if (!text) return '';
+  return text.length > limit ? text.slice(0, limit) : text;
+}
+
+function historyThumb(value) {
+  const text = historyText(value, HISTORY_THUMB_LIMIT);
+  if (!text) return '';
+  if (/^https?:\/\//i.test(text)) return text;
+  if (/^\/api\//.test(text)) return text;
+  return '';
+}
+
+function historyArtists(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const raw of value) {
+    if (out.length >= HISTORY_ARTIST_LIMIT) break;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const name = historyText(raw.name);
+    const id = historyText(raw.id, HISTORY_ID_LIMIT);
+    const thumb = historyThumb(raw.thumb);
+    if (!name && !id) continue;
+    const artist = { name };
+    if (id) artist.id = id;
+    if (thumb) artist.thumb = thumb;
+    out.push(artist);
+  }
+  return out;
+}
+
+function historyAlbum(value) {
+  if (typeof value === 'string') {
+    const name = historyText(value);
+    return name ? { id: '', name } : null;
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const id = historyText(value.id, HISTORY_ID_LIMIT);
+  const name = historyText(value.name);
+  const thumb = historyThumb(value.thumb);
+  const artist = historyText(value.artist);
+  if (!id && !name && !thumb && !artist) return null;
+  const album = { id, name };
+  if (thumb) album.thumb = thumb;
+  if (artist) album.artist = artist;
+  return album;
+}
+
+// Mirrors lib/store.js sanitization so optimistic entries and library.json
+// agree on bounds and allowed thumbnail schemes.
+export function sanitizeHistoryTrack(track) {
+  const artists = historyArtists(track?.artists);
+  const album = historyAlbum(track?.album);
+  const fallbackArtist = artists
+    .map((artist) => artist.name)
+    .filter(Boolean)
+    .join(', ');
+  const rawDuration = track?.duration;
+  return {
+    title: historyText(track?.title),
+    artist: historyText(track?.artist) || fallbackArtist,
+    artists,
+    album,
+    thumb: historyThumb(track?.thumb) || historyThumb(track?.displayThumb),
+    duration:
+      typeof rawDuration === 'number' && Number.isFinite(rawDuration) && rawDuration > 0
+        ? Math.min(Math.round(rawDuration), HISTORY_DURATION_MAX)
+        : 0,
+    explicit: track?.explicit === true,
+  };
+}
+
+export function recordHistory(track, options = {}) {
+  if (!isTrackId(track?.id)) return null;
+  const history = Array.isArray(state.library.history) ? state.library.history : [];
+  const requestedId =
+    typeof options.entryId === 'string' && HISTORY_ENTRY_ID.test(options.entryId)
+      ? options.entryId
+      : '';
+  const entryId =
+    requestedId && !history.some((entry) => entry.entryId === requestedId)
+      ? requestedId
+      : makeHistoryEntryId();
+  // Optimistic prediction until the server's cache/download check answers.
+  const downloaded =
+    Array.isArray(state.downloads) &&
+    state.downloads.some((entry) => entry.id === track.id && entry.status === 'completed');
+  const entry = {
+    ...track,
+    ...sanitizeHistoryTrack(track),
+    entryId,
+    playedAt: new Date().toISOString(),
+    source: downloaded ? 'offline_downloads' : 'on_this_pc',
+    listenedSeconds: 0,
+  };
+  state.library.history = [entry, ...history.slice(0, HISTORY_LIMIT - 1)];
+  state.stats.plays = (Number(state.stats.plays) || 0) + 1;
+  emit('stats:changed');
+  historyWriteChain = historyWriteChain
+    .catch(() => {})
+    .then(async () => {
+      let result = null;
+      try {
+        result = await api.post('/api/history', { track, entryId });
+      } catch {
+        return null;
+      }
+      if (!result || typeof result !== 'object') return result;
+      const target =
+        state.library.history.find((item) => item.entryId === entryId) ||
+        (typeof result.entryId === 'string' &&
+          state.library.history.find((item) => item.entryId === result.entryId)) ||
+        entry;
+      if (
+        typeof result.entryId === 'string' &&
+        HISTORY_ENTRY_ID.test(result.entryId) &&
+        result.entryId !== target.entryId
+      ) {
+        target.entryId = result.entryId;
+      }
+      if (typeof result.playedAt === 'string' && Number.isFinite(Date.parse(result.playedAt))) {
+        target.playedAt = result.playedAt;
+      }
+      if (HISTORY_SOURCES.has(result.source)) target.source = result.source;
+      if (result.metadata && typeof result.metadata === 'object') {
+        Object.assign(target, sanitizeHistoryTrack({ ...target, ...result.metadata }));
+      }
+      return result;
+    });
+  return entry;
+}
+
+export function updateHistoryListened(entryId, totalSeconds) {
+  const id = String(entryId || '');
+  if (!HISTORY_ENTRY_ID.test(id)) return Promise.resolve(null);
+  const seconds = Math.max(0, Math.min(Math.floor(Number(totalSeconds) || 0), 604800));
+  const entry = state.library.history.find((item) => item.entryId === id);
+  if (entry) {
+    const previous =
+      typeof entry.listenedSeconds === 'number' &&
+      Number.isFinite(entry.listenedSeconds) &&
+      entry.listenedSeconds >= 0
+        ? entry.listenedSeconds
+        : 0;
+    entry.listenedSeconds = Math.max(previous, seconds);
+  }
+  emit('stats:changed');
+  const request = historyWriteChain
+    .catch(() => {})
+    .then(() => api.patch(`/api/history/${encodeURIComponent(id)}`, { listenedSeconds: seconds }))
+    .catch(() => null);
+  historyWriteChain = request.catch(() => {});
+  return request;
 }
 
 export async function clearHistory() {
+  // Let any queued POST /api/history or listenedSeconds PATCH land before the
+  // DELETE, otherwise a late POST would recreate an entry after the clear.
+  await historyWriteChain.catch(() => {});
   await api.del('/api/history');
   state.library.history = [];
   emit('library:changed');
+  emit('stats:changed');
 }
 
 export function addListeningSeconds(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 0) return;
   state.stats.seconds = (state.stats.seconds || 0) + seconds;
+  emit('stats:changed');
   api.post('/api/stats', { seconds }).catch(() => {});
 }
 
-export async function patchSettings(patch) {
-  state.settings = { ...state.settings, ...patch };
-  if (patch.eq) state.settings.eq = { ...state.settings.eq, ...patch.eq };
-  applyTheme();
-  emit('settings:changed', patch);
-  try {
-    const saved = await api.patch('/api/settings', patch);
-    state.settings = { ...state.settings, ...saved };
-    state.settings.eq = { ...state.settings.eq, ...(saved.eq || {}) };
-    return saved;
-  } catch (error) {
-    console.error('[settings]', error);
-    throw error;
+// Settings are patched optimistically, then persisted one request at a time.
+// A newer intent for a key always wins: responses only adopt keys whose
+// revision did not move, a failed request only rolls back keys with no newer
+// intent, and pending patches coalesce into the next request. Without this a
+// slow slider PATCH could land after a preset and restore the old value on
+// disk, or a failure could leave the UI showing a value the server rejected.
+const settingsPatchRevisions = new Map();
+// Last settings object the server confirmed (or the last loaded library
+// snapshot). Rollbacks restore from here, never from a half-applied patch.
+let confirmedSettings = null;
+let pendingSettingsPatch = null;
+let pendingSettingsWaiters = [];
+let inFlightSettingsPatch = null;
+let settingsWriteInFlight = false;
+let settingsWriteGeneration = 0;
+let settingsIdleWaiters = [];
+
+function cloneSettingValue(value) {
+  if (Array.isArray(value)) return value.map(cloneSettingValue);
+  if (value && typeof value === 'object') {
+    const copy = {};
+    Object.keys(value).forEach((key) => {
+      copy[key] = cloneSettingValue(value[key]);
+    });
+    return copy;
   }
+  return value;
+}
+
+function settingsValuesEqual(left, right) {
+  if (left === right) return true;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return (
+      left.length === right.length &&
+      left.every((value, index) => settingsValuesEqual(value, right[index]))
+    );
+  }
+  if (left && right && typeof left === 'object' && typeof right === 'object') {
+    const leftKeys = Object.keys(left);
+    const rightKeys = Object.keys(right);
+    if (leftKeys.length !== rightKeys.length) return false;
+    return leftKeys.every(
+      (key) =>
+        Object.prototype.hasOwnProperty.call(right, key) &&
+        settingsValuesEqual(left[key], right[key])
+    );
+  }
+  return false;
+}
+
+function mergeSettingsPatch(base, next) {
+  const merged = { ...(base || {}), ...(next || {}) };
+  if ((base && base.eq) || (next && next.eq)) {
+    merged.eq = { ...(base?.eq || {}), ...(next?.eq || {}) };
+  }
+  return merged;
+}
+
+function confirmedSnapshot() {
+  if (!confirmedSettings) confirmedSettings = cloneSettingValue(state.settings);
+  return confirmedSettings;
+}
+
+// A library load (boot, account change, backup import) is authoritative for
+// everything the server has on disk. Adopt it so a later failed write rolls
+// back to the restored values instead of the pre-import ones.
+export function adoptSettingsSnapshot(settings = state.settings) {
+  confirmedSettings = cloneSettingValue(settings);
+}
+
+function applySettingsPatchLocally(patch) {
+  state.settings = mergeSettingsPatch(state.settings, patch);
+  // Volume, mute and other unrelated patches must not touch the accent CSS
+  // variables; only accent/animation settings actually change the theme.
+  if ('accent' in patch || 'customAccent' in patch || 'animations' in patch) applyTheme();
+  emit('settings:changed', patch);
+}
+
+function resolveSettingsIdle() {
+  if (settingsWriteInFlight || pendingSettingsPatch) return;
+  const waiters = settingsIdleWaiters;
+  settingsIdleWaiters = [];
+  waiters.forEach((resolve) => resolve());
+}
+
+// Resolve with true when the latest intent for the waiter's keys was saved,
+// false when it failed, or 'superseded' when a newer intent replaced it before
+// this request settled. It never rejects, so UI handlers do not need a
+// try/catch just to avoid unhandled rejections.
+function resolveSettingsWaiters(waiters, failedKeys) {
+  waiters.forEach((waiter) => {
+    const superseded = waiter.keys.some(
+      (key) => settingsPatchRevisions.get(key) !== waiter.revisions[key]
+    );
+    if (superseded) {
+      waiter.resolve('superseded');
+      return;
+    }
+    if (!failedKeys) {
+      waiter.resolve(true);
+      return;
+    }
+    waiter.resolve(waiter.keys.some((key) => failedKeys.has(key)) ? false : true);
+  });
+}
+
+function handleSettingsSuccess(saved, patch, revisions, waiters) {
+  if (saved && typeof saved === 'object') {
+    confirmedSettings = cloneSettingValue(mergeSettingsPatch(confirmedSnapshot(), saved));
+  }
+  const adopted = {};
+  Object.keys(patch).forEach((key) => {
+    if (settingsPatchRevisions.get(key) !== revisions[key]) return;
+    if (key === 'eq') {
+      if (!saved?.eq) return;
+      const nextEq = { ...state.settings.eq, ...saved.eq };
+      if (!settingsValuesEqual(state.settings.eq, nextEq)) {
+        state.settings.eq = nextEq;
+        adopted.eq = nextEq;
+      }
+      return;
+    }
+    if (!saved || !Object.prototype.hasOwnProperty.call(saved, key)) return;
+    if (!settingsValuesEqual(state.settings[key], saved[key])) {
+      state.settings[key] = saved[key];
+      adopted[key] = saved[key];
+    }
+  });
+  if (Object.keys(adopted).length) {
+    if ('accent' in adopted || 'customAccent' in adopted || 'animations' in adopted) {
+      applyTheme();
+    }
+    emit('settings:changed', adopted);
+  }
+  resolveSettingsWaiters(waiters, null);
+}
+
+function handleSettingsFailure(error, patch, revisions, waiters) {
+  console.error('[settings]', error);
+  const confirmed = confirmedSnapshot();
+  const reverted = {};
+  const failedKeys = new Set();
+  Object.keys(patch).forEach((key) => {
+    // A newer intent is queued for this key: let that request decide the final
+    // value instead of rolling back under it.
+    if (settingsPatchRevisions.get(key) !== revisions[key]) return;
+    failedKeys.add(key);
+    if (key === 'eq') {
+      const nextEq = cloneSettingValue(confirmed.eq || state.settings.eq);
+      if (!settingsValuesEqual(state.settings.eq, nextEq)) {
+        state.settings.eq = nextEq;
+        reverted.eq = nextEq;
+      }
+      return;
+    }
+    if (!Object.prototype.hasOwnProperty.call(confirmed, key)) return;
+    if (!settingsValuesEqual(state.settings[key], confirmed[key])) {
+      state.settings[key] = cloneSettingValue(confirmed[key]);
+      reverted[key] = cloneSettingValue(confirmed[key]);
+    }
+  });
+  if (Object.keys(reverted).length) {
+    if ('accent' in reverted || 'customAccent' in reverted || 'animations' in reverted) {
+      applyTheme();
+    }
+    emit('settings:changed', reverted);
+  }
+  if (failedKeys.size) {
+    emit('toast', {
+      message: "Couldn't save setting. Please try again.",
+      kind: 'error',
+    });
+  }
+  resolveSettingsWaiters(waiters, failedKeys.size ? failedKeys : null);
+}
+
+function pumpSettingsWrites() {
+  if (settingsWriteInFlight) return;
+  if (!pendingSettingsPatch) {
+    resolveSettingsIdle();
+    return;
+  }
+  const patch = pendingSettingsPatch;
+  const waiters = pendingSettingsWaiters;
+  const revisions = {};
+  Object.keys(patch).forEach((key) => {
+    revisions[key] = settingsPatchRevisions.get(key) || 0;
+  });
+  const generation = settingsWriteGeneration;
+  pendingSettingsPatch = null;
+  pendingSettingsWaiters = [];
+  inFlightSettingsPatch = patch;
+  settingsWriteInFlight = true;
+  api.patch('/api/settings', patch).then(
+    (saved) => {
+      settingsWriteInFlight = false;
+      inFlightSettingsPatch = null;
+      try {
+        if (generation === settingsWriteGeneration) {
+          handleSettingsSuccess(saved, patch, revisions, waiters);
+        } else {
+          waiters.forEach((waiter) => waiter.resolve('superseded'));
+        }
+      } finally {
+        pumpSettingsWrites();
+      }
+    },
+    (error) => {
+      settingsWriteInFlight = false;
+      inFlightSettingsPatch = null;
+      try {
+        if (generation === settingsWriteGeneration) {
+          handleSettingsFailure(error, patch, revisions, waiters);
+        } else {
+          waiters.forEach((waiter) => waiter.resolve('superseded'));
+        }
+      } finally {
+        pumpSettingsWrites();
+      }
+    }
+  );
+}
+
+export function patchSettings(patch) {
+  if (!patch || typeof patch !== 'object') return Promise.resolve(false);
+  const keys = Object.keys(patch);
+  if (!keys.length) return Promise.resolve(true);
+  const normalized = mergeSettingsPatch({}, patch);
+  const revisions = {};
+  keys.forEach((key) => {
+    const revision = (settingsPatchRevisions.get(key) || 0) + 1;
+    settingsPatchRevisions.set(key, revision);
+    revisions[key] = revision;
+  });
+  applySettingsPatchLocally(normalized);
+  return new Promise((resolve) => {
+    pendingSettingsWaiters.push({ keys, revisions, resolve });
+    pendingSettingsPatch = pendingSettingsPatch
+      ? mergeSettingsPatch(pendingSettingsPatch, normalized)
+      : normalized;
+    pumpSettingsWrites();
+  });
+}
+
+// A preset/reset is about to replace a key's value: drop that key from the
+// coalesced queue and move its revision so an in-flight response cannot adopt
+// or roll back the stale value when it lands.
+export function invalidateSettingsPatches(keys) {
+  if (!Array.isArray(keys) || !keys.length) return;
+  const invalidated = new Set(keys);
+  invalidated.forEach((key) => {
+    settingsPatchRevisions.set(key, (settingsPatchRevisions.get(key) || 0) + 1);
+  });
+  if (pendingSettingsPatch) {
+    const next = { ...pendingSettingsPatch };
+    invalidated.forEach((key) => {
+      delete next[key];
+    });
+    pendingSettingsPatch = Object.keys(next).length ? next : null;
+    if (!pendingSettingsPatch) {
+      const waiters = pendingSettingsWaiters;
+      pendingSettingsWaiters = [];
+      waiters.forEach((waiter) => {
+        if (waiter.keys.every((key) => invalidated.has(key))) {
+          waiter.resolve('superseded');
+        } else {
+          pendingSettingsWaiters.push(waiter);
+        }
+      });
+    }
+  }
+  resolveSettingsIdle();
+}
+
+// Backup import replaces the whole library. Bump the generation so a response
+// from before the import can never write its old values back into the restored
+// state, and release anyone waiting on the discarded queue.
+export function resetSettingsWrites() {
+  settingsWriteGeneration += 1;
+  const waiters = pendingSettingsWaiters;
+  pendingSettingsPatch = null;
+  pendingSettingsWaiters = [];
+  inFlightSettingsPatch = null;
+  waiters.forEach((waiter) => waiter.resolve('superseded'));
+  resolveSettingsIdle();
+}
+
+// The import dialog must not race an in-flight PATCH: wait for the queue to
+// drain before replacing library.json.
+export function flushSettingsWrites() {
+  if (!settingsWriteInFlight && !pendingSettingsPatch) return Promise.resolve();
+  return new Promise((resolve) => settingsIdleWaiters.push(resolve));
 }
 
 function playlistWritePath(playlist, suffix = '') {
@@ -1225,6 +1731,17 @@ function playlistWritePath(playlist, suffix = '') {
   return base + suffix;
 }
 
+function validUniqueTracks(tracks) {
+  const seen = new Set();
+  const list = [];
+  for (const track of Array.isArray(tracks) ? tracks : []) {
+    if (!isTrackId(track?.id) || seen.has(track.id)) continue;
+    seen.add(track.id);
+    list.push(track);
+  }
+  return list;
+}
+
 // The new local playlist exists in state before this function returns, so the
 // caller can navigate immediately. `done` settles after the remote push. An ON
 // playlist uses the remote route and is pushed once; an OFF playlist uses the
@@ -1232,25 +1749,26 @@ function playlistWritePath(playlist, suffix = '') {
 export function createPlaylist(
   name,
   description = '',
-  { id = makeLocalPlaylistId(), track = null, syncMode = 'off' } = {}
+  { id = makeLocalPlaylistId(), track = null, tracks = null, syncMode = 'off' } = {}
 ) {
   const mode = syncMode === 'on' ? 'on' : 'off';
   const now = Date.now();
   const revision = libraryRevision;
-  const seed = isTrackId(track?.id) ? track : null;
+  const seeds = validUniqueTracks(Array.isArray(tracks) && tracks.length ? tracks : [track]);
+  const seed = seeds[0] || null;
   const playlist = {
     id,
     name,
     description,
     thumb: seed?.thumb || '',
-    tracks: seed ? [seed] : [],
+    tracks: seeds.slice(),
     syncMode: mode,
     origin: 'user',
     remoteAccountId: mode === 'on' ? state.account.email || '' : '',
     remotePlaylistId: '',
     remoteOwned: false,
     remoteSaved: false,
-    syncedTrackIds: mode === 'on' && seed ? [seed.id] : [],
+    syncedTrackIds: mode === 'on' ? seeds.map((entry) => entry.id) : [],
     lastSyncedAt: 0,
     createdAt: now,
     updatedAt: now,
@@ -1259,44 +1777,67 @@ export function createPlaylist(
   emit('library:changed');
   beginPlaylistWrite(playlist.id);
   const path = mode === 'on' ? '/api/playlists/remote' : '/api/playlists';
+  let created = false;
   const done = api
     .post(path, { id: playlist.id, name, description, track: seed || undefined, syncMode: mode })
-    .then((result) => {
+    .then(async (result) => {
       const saved = result?.playlist || result;
       if (!saved) return playlist;
       if (saved.deleted) return saved;
-      // A different local id means the server rejected the optimistic id (a
-      // collision). Adopt its entry so later writes address the real one.
+      created = true;
+      let target = playlist;
       if (saved.id && saved.id !== playlist.id) {
+        // A different local id means the server rejected the optimistic id (a
+        // collision). Adopt its entry so later writes address the real one.
+        const optimisticTracks = playlist.tracks.slice();
+        if (optimisticTracks.length > 1) saved.tracks = optimisticTracks;
         const at = state.library.playlists.findIndex((entry) => entry.id === playlist.id);
         if (at >= 0) state.library.playlists[at] = saved;
         emit('library:changed');
-        return saved;
+        target = saved;
+      } else {
+        // Adopt only the remote link. The response can predate a rename or a
+        // track edit that waited for this create, so the fields the user changed
+        // stay as they are.
+        const previousMode = playlist.syncMode;
+        if (saved.remotePlaylistId) playlist.remotePlaylistId = saved.remotePlaylistId;
+        if (typeof saved.remoteOwned === 'boolean') playlist.remoteOwned = saved.remoteOwned;
+        if (typeof saved.remoteSaved === 'boolean') playlist.remoteSaved = saved.remoteSaved;
+        if (saved.remoteAccountId) playlist.remoteAccountId = saved.remoteAccountId;
+        if (saved.syncMode && saved.syncMode !== playlist.syncMode) playlist.syncMode = saved.syncMode;
+        if (playlist.syncMode === 'off') {
+          playlist.syncedTrackIds = [];
+        } else if (Array.isArray(saved.syncedTrackIds)) {
+          playlist.syncedTrackIds = Array.from(
+            new Set([...(playlist.syncedTrackIds || []), ...saved.syncedTrackIds])
+          );
+        }
+        if (saved.lastSyncedAt) {
+          playlist.lastSyncedAt = Math.max(playlist.lastSyncedAt || 0, saved.lastSyncedAt);
+        }
+        if (playlist.syncMode !== previousMode) emit('library:changed');
       }
-      // Adopt only the remote link. The response can predate a rename or a
-      // track edit that waited for this create, so the fields the user changed
-      // stay as they are.
-      const previousMode = playlist.syncMode;
-      if (saved.remotePlaylistId) playlist.remotePlaylistId = saved.remotePlaylistId;
-      if (typeof saved.remoteOwned === 'boolean') playlist.remoteOwned = saved.remoteOwned;
-      if (typeof saved.remoteSaved === 'boolean') playlist.remoteSaved = saved.remoteSaved;
-      if (saved.remoteAccountId) playlist.remoteAccountId = saved.remoteAccountId;
-      if (saved.syncMode && saved.syncMode !== playlist.syncMode) playlist.syncMode = saved.syncMode;
-      if (playlist.syncMode === 'off') {
-        playlist.syncedTrackIds = [];
-      } else if (Array.isArray(saved.syncedTrackIds)) {
-        playlist.syncedTrackIds = Array.from(
-          new Set([...(playlist.syncedTrackIds || []), ...saved.syncedTrackIds])
-        );
+      const remaining = seeds.slice(1);
+      for (let index = 0; index < remaining.length; index += 1) {
+        const extra = remaining[index];
+        try {
+          await api.post(playlistWritePath(target, '/tracks'), { track: extra });
+        } catch (error) {
+          // Drop the failed track and any later seeds that never reached the
+          // server, keeping the created playlist and the tracks that did save.
+          if (revision === libraryRevision) {
+            const unsent = new Set(remaining.slice(index).map((entry) => entry.id));
+            target.tracks = (target.tracks || []).filter((entry) => !unsent.has(entry.id));
+            target.updatedAt = Date.now();
+            emit('library:changed');
+          }
+          throw error;
+        }
       }
-      if (saved.lastSyncedAt) {
-        playlist.lastSyncedAt = Math.max(playlist.lastSyncedAt || 0, saved.lastSyncedAt);
-      }
-      if (playlist.syncMode !== previousMode) emit('library:changed');
-      return playlist;
+      return target;
     })
     .catch((error) => {
-      if (revision === libraryRevision) {
+      if (!created && revision === libraryRevision) {
         state.library.playlists = state.library.playlists.filter((entry) => entry.id !== playlist.id);
         emit('library:changed');
       }
@@ -1422,6 +1963,22 @@ export async function addToPlaylist(id, track) {
   }
 }
 
+export async function addTracksToPlaylist(id, tracks) {
+  const playlist = state.library.playlists.find((entry) => entry.id === id);
+  if (!playlist) {
+    const error = new Error('Playlist not found');
+    error.code = 'local';
+    throw error;
+  }
+  if (playlistAccountMismatch(playlist)) throw lockedPlaylistError(playlist);
+  const existing = new Set(playlist.tracks.map((entry) => entry.id));
+  const missing = validUniqueTracks(tracks).filter((track) => !existing.has(track.id));
+  for (const track of missing) {
+    await addToPlaylist(id, track);
+  }
+  return { playlist, added: missing.length };
+}
+
 export async function removeFromPlaylist(id, trackId, { fromPage = false } = {}) {
   const playlist = state.library.playlists.find((entry) => entry.id === id);
   if (!playlist) {
@@ -1483,6 +2040,22 @@ export async function addToAccountPlaylist(remoteId, track, info = {}) {
     emit('library:changed');
   }
   return saved || null;
+}
+
+export async function addTracksToAccountPlaylist(remoteId, tracks, info = {}) {
+  const id = normalizeRemotePlaylistId(remoteId);
+  if (!id) throw new Error('Playlist not found');
+  const mirror = state.library.playlists.find(
+    (entry) => normalizeRemotePlaylistId(entry.remotePlaylistId) === id
+  );
+  if (mirror) return addTracksToPlaylist(mirror.id, tracks);
+  const list = validUniqueTracks(tracks);
+  let playlist = null;
+  for (const track of list) {
+    const saved = await addToAccountPlaylist(remoteId, track, info);
+    if (saved) playlist = saved;
+  }
+  return { playlist, added: list.length };
 }
 
 export async function removeFromAccountPlaylist(remoteId, trackId, { fromPage = false } = {}) {

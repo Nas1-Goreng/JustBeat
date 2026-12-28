@@ -1,191 +1,134 @@
 <p align="center">
-  <img src="renderer/assets/icon.png" width="88" height="88" alt="Just Beat">
+  <img src="renderer/assets/icon.png" width="88" height="88" alt="Just Beat app icon">
 </p>
 
 <h1 align="center">Just Beat</h1>
 
 <p align="center">
-  <strong>A proper Windows desktop client for YouTube Music.</strong><br>
-  Stream, download, browse and sync your music — with synced lyrics, a 10-band EQ,
-  offline playback and optional Discord Rich Presence.
+  A Windows desktop client for YouTube Music: stream, download and organize<br>
+  your music, with synced lyrics, a 10-band equalizer and offline playback.
 </p>
 
 <p align="center">
   <a href="https://github.com/Nas1-Goreng/JustBeat/releases/latest">
-    <img src="https://img.shields.io/badge/Download-Windows%20build-2ea44f?style=for-the-badge&logo=windows&logoColor=white" alt="Download the Windows build">
+    <img src="https://img.shields.io/badge/Download-Windows%20installer-2ea44f?style=for-the-badge&logo=windows&logoColor=white" alt="Download the Windows installer">
   </a>
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11">
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11, 64-bit">
+  <img src="https://img.shields.io/badge/Version-1.0.5-blue?style=flat-square" alt="Version 1.0.5">
   <img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square" alt="GPL-3.0">
 </p>
 
-![Just Beat home screen](docs/screenshots/home.jpg)
+![Just Beat Home screen with Quick picks, Speed dial and the Now Playing panel showing synced lyrics](docs/screenshots/home.jpg)
 
-Just Beat is a from-scratch Electron desktop client for YouTube Music.
-It streams from YouTube Music, plays through yt-dlp, and keeps your likes,
-playlists, downloads and history on your PC. Available as a standard Windows
-installer or a portable build. No account required, no telemetry.
+## Quick start
 
-## What's new in v1.0.4
+1. **Download** `Just-Beat-Setup-1.0.5.exe` from the [latest GitHub release](https://github.com/Nas1-Goreng/JustBeat/releases/latest).
+2. **Install.** Run the file, choose an install folder or keep the default, and finish. It installs for the current user, so no admin rights are needed, and adds desktop and Start menu shortcuts.
+3. **Launch** Just Beat from the desktop shortcut or the Start menu.
+4. **SmartScreen warning?** The build is unsigned, so Windows may show "Windows protected your PC". Click **More info → Run anyway**. Only download the installer from the releases page linked above.
 
-### Security & Core Fixes
+**Requirements:** Windows 10 or 11 (64-bit), an internet connection for browsing, streaming and downloads, and about 350 MB of free disk space, plus room for downloads and caches. Keep the installed folder intact: the app needs `resources\yt-dlp.exe` in it to resolve streams and save downloads.
 
-- **SSRF protection** — the artwork proxy only follows up to three redirects,
-  each one staying on the original YouTube/Google image host, rejects loopback
-  and private addresses, and requires a real image response. A malicious
-  redirect can no longer be used to reach another service.
-- **Discord race condition** — logging out and signing into a different Discord
-  account quickly no longer lets a slow handshake restore the old session or
-  send presence for the previous token.
-- **API hardening** — the local server only answers requests addressed to
-  `127.0.0.1` or `localhost` on its own port, returns a clean 400 for malformed
-  JSON, hides internal error text behind a generic 500, and sends no wildcard
-  CORS header. The folder bridge only opens the download folder or app data
-  folders and refuses executables.
-- **Download engine update** — the bundled yt-dlp engine is updated to
-  2026.12.06 with an m4a → webm → best audio → best fallback chain, restoring
-  downloads and stream resolution after YouTube's backend change produced
-  "Requested format is not available".
-- **Cleaner failures** — `/api/health` reports the real running version, and a
-  failed download start returns a simple message while the raw yt-dlp error
-  stays in the console log.
+The installer is the maintained build. For reference, the old portable `Just-Beat-Desktop-Windows.zip` is still on the [v1.0.0 release](https://github.com/Nas1-Goreng/JustBeat/releases/tag/v1.0.0), but it is unmaintained and gets no updates. If you used it, install the `.exe` and delete the extracted folder; your library, settings and downloads are kept.
 
-### Stability & Performance
+## Features
 
-- **UI race conditions** — a slow response for a page, mood or search you
-  already left can no longer replace the current view or reset its scroll
-  position. The "Go to album" fallback searches once, and a forced Home refresh
-  requested during an in-flight load now runs instead of being dropped.
-- **Optimistic UI fixes** — rapid Like/Unlike, Save or Follow clicks are sent
-  one at a time, and only the last click can roll back to the last
-  server-confirmed state, so the UI and server stay in sync.
-- **Stream timeout** — audio streams now abort after 15 seconds without data
-  instead of hanging playback forever.
-- **Memory leak** — the artist thumbnail cache is capped at 500 entries with
-  FIFO eviction, so a long session cannot grow it without bound.
-- **Download polling** — overlapping polls are prevented, so completion
-  announcements cannot duplicate.
+### Find music
 
-### Polish
+- **Home.** Opens with a greeting that follows the clock, your library counts, **Quick picks** built from your own plays and refreshed each local day, **Speed dial** with up to six shortcuts, and **Jump back in** with one card per recent song, newest first.
+- **Search.** Click the search bar or press `/`; search ignores case and spacing, ranks exact artist and album matches first, and shows a top-result card above filterable songs, albums, artists and playlists. Podcasts, episodes and long non-music uploads are filtered out, and **Hide music videos** (Settings → Playback) keeps video results out of Home, Explore and Search without touching playlists.
+- **Explore.** Browse YouTube Music charts for 70 countries, ranked Top artists, and moods & moments and genres that open curated shelves.
+- **Artist and album pages.** Artist pages have Play, Shuffle and Radio buttons, a Latest release card with Play and Add, the top five songs with play counts, a **See all** link to the full song catalog, and shelves such as Singles & EPs and Fans also like. Album and release cards open their own pages rather than playing.
 
-- Fixed duplicate "Download Complete" toasts.
-- Backup imports now strictly validate settings: unknown keys are dropped,
-  wrong types and out-of-range values fall back to defaults, and the EQ keeps
-  exactly ten bands, so an invalid volume or playback rate cannot crash the app.
-- Fixed the in-app Update Modal showing raw HTML tags instead of formatted
-  text; release notes now render with styled headings, lists and bold text.
+### Play
 
-## What's new in v1.0.2
+- **Player bar.** The bar along the bottom has the seek bar, shuffle, repeat, like, the track menu, mute and an inline volume slider, the Sleep timer button and Expand. The Now Playing side panel opens lyrics, queue and related tracks in tabs, and the Windows media keys work too.
+- **Full Player.** Click Expand or press `F` to open the Full Player: cover, title, seek bar, controls and actions beside a `Lyrics | Queue | Related` panel, over a blurred, warped copy of the album art. Click the cover to hide the panel and center it; a track with no lyrics does the same after five seconds.
+- **Lyrics.** Synced lyrics come from LRCLIB when available, with a plain-text YouTube Music fallback when LRCLIB has no match. The active line is highlighted and followed automatically; scrolling manually pauses follow, and Settings → Lyrics controls auto-follow, font size and line spacing.
+- **Queue and related.** The Queue tab holds what plays next (use Play next or Add to queue from any track menu); the Related tab lists related tracks from YouTube Music. Right-click a row or use `...` for Play now, Play next, Add to queue, Like, Add to playlist, Download (or Remove from download), Go to artist/album and Copy link.
+- **Equalizer, speed and normalization.** Settings → Equalizer has a 10-band EQ with preamp, presets and custom bands. Settings → Playback sets playback speed (0.75×–2×), loudness normalization and audio quality (High, Normal up to 128 kbps, Data saver up to 96 kbps).
 
-- **Sleep timer** — stop playback from the moon button beside the volume
-  control. Choose **Time** (1–480 minutes), **Tracks** (1–100 songs) or **End of
-  queue**, with 5m–1h presets, an optional **Fade out** over 5–20 seconds,
-  **Finish current song** so a track is never cut off, and **Pause**, **Sleep**
-  or **Shut down** as the action. The player bar shows the countdown or songs
-  left.
-- **Data & Backup** — Settings → Data & Backup exports your playlists, likes,
-  history, saved albums and artists, and settings to one JSON file, and imports
-  it back after a confirmation. Logins and downloaded audio are not included.
-  Import replaces the library atomically and reloads the app immediately.
-- **Dynamic update pill** — the redundant Explore button in the top-right is
-  gone. When a newer build is on GitHub, an amber pill fades in showing
-  `v1.0.1 → v1.0.2`, turns into `Downloading... N%` when you start the download,
-  and then offers `Restart to Update`. The in-app dialog shows the release notes
-  with View on GitHub / Later / Update Now. Nothing downloads until you ask, and
-  Settings → About has a manual Check for Updates button.
+### Keep and organize
 
-## What it does
+- **Library.** Like songs, create playlists, save albums and follow artists without signing in; Library keeps liked songs, playlists, saved albums, artists and history on this PC. Signed in with **More content** on, Library → YouTube Music shows your account's own library live without copying it locally.
+- **Playlists.** Create local-only playlists, or turn on **Sync to YouTube Music** when creating one to keep it in two-way sync (the mode is locked after creation). Click the padlock in a playlist header to unlock drag reordering (or use Move up / Move down in the track menu); badges show Local only, Synced, Downloaded or `X/Y`.
+- **Downloads.** Download a song, album or whole playlist; the queue skips songs you already have, retries temporary YouTube limits and shows per-track progress. Settings → Downloads & storage changes the download folder (default `Music\Just Beat`) and concurrency from 1 to 10 songs at once (default 2; lowering it lets active downloads finish). Downloaded songs play from disk with covers saved offline; files are audio, usually `.m4a` and sometimes `.webm` depending on the source.
+- **Caches.** Settings → Downloads & storage also sets the artwork cache (default 200 MB) and song cache (default 1 GB), or turns either off. Songs you have streamed can replay without a connection until the cache evicts them, and clearing a cache never touches downloads, offline covers, likes, playlists or history.
+- **Listening stats.** Settings → Listening stats turns plays recorded on this PC into a dashboard for 30 days, 6 months or all time, with hours, streaks, top tracks and artists, habits, sources and discoveries, filterable by source. **Share** copies a text summary, the `...` menu clears history after confirmation, history keeps the latest 5,000 plays, and old entries without dates or timing are left out of those totals; nothing is uploaded.
+- **Backup.** Settings → Data & Backup exports playlists, liked songs, history, saved albums and artists, and settings to one JSON file, and imports it back after confirmation (import replaces the library and reloads). Logins, downloaded audio and caches are not included.
 
-- **Play nearly anything on YouTube Music** — songs, albums, artists, playlists,
-  radio, charts, moods and genres.
-- **Download for offline listening** — a two-slot queue with per-track progress;
-  downloaded songs play from disk and show offline covers.
-- **Keep a real library** — liked songs, local playlists, saved albums, followed
-  artists, history and listening stats, with one-file backup and restore from
-  Settings. Logins and downloaded audio are not part of a backup.
-- **Sign in only if you want to** — read your YouTube Music playlists and
-  library, like songs, follow artists and edit playlists. Synced playlists push
-  changes both ways.
-- **Listen your way** — 10-band EQ with presets, normalization, playback speed,
-  dynamic or custom accent colors, and a sleep timer with time, track-count and
-  end-of-queue modes, presets, a player-bar countdown, optional fade-out and
-  Pause / Sleep / Shut down actions.
-- **Follow the lyrics** — synced LRCLIB lyrics in the full player, with a queue,
-  related tracks and media keys.
-- **Show what you're playing** — Discord Rich Presence with album art, progress,
-  play/pause state and a real Online / Idle / Do Not Disturb status.
+### Account and integrations
 
-## Sleep timer
+- **Optional YouTube Music sign-in.** Sign in from Settings → Account in a separate Google window; enter your password only there, as Just Beat never sees it. With **More content** on, Home and Search use your account, your playlists appear in the sidebar and Library → YouTube Music reads your account library live; signed out, everything stays local.
+- **Writes happen only when you act.** Signed in with **More content** on, likes, album saves, follows and playlist edits (including synced playlist order) update the screen first and are sent to YouTube Music; if YouTube rejects a change, the app rolls it back and tells you why. There is no background sync or polling while minimized.
+- **Age-restricted (18+) songs.** With Settings → Playback → **Allow age-restricted content (18+)** on (the default) and an account signed in, 18+ tracks can play and download using your session; otherwise YouTube blocks them for anonymous requests. The session is encrypted with Windows DPAPI in `account.bin`.
+- **Discord Rich Presence.** Connect in Settings → Discord Rich Presence (OAuth in your browser; the local callback uses port 3000), then turn on **Enable Rich Presence**, to show the current track with album art, live progress, play/pause icons and a Listen on YouTube Music button. Dropdowns pick the details and state lines, the large-image tooltip, the large image (album art or app logo), the small image (play/pause icon or artist photo), the activity type and your real account status (Online, Idle, Do Not Disturb or Streaming); **Show when paused** is optional.
+- **Discord limits.** Discord does not officially support third-party user-session presence, so use it at your own risk; logging out revokes the session and deletes `discord.bin`. If port 3000 is busy or Discord's Activity Privacy setting blocks activities, nothing appears.
 
-Click the moon button next to the volume control to stop playback without
-leaving the app. The player bar shows the remaining time (`01:00`) or, in
-Tracks mode, the songs left (`Tracks: 3 left`).
+### Personalize
 
-- **Time** — stop after 1–480 minutes, with 5m–1h presets and a live
-  `STOPS AT 3:48 PM` clock line.
-- **Tracks** — stop after 1–100 songs. Count skipped songs on (default) or only
-  songs you listened to at least 90% of.
-- **End of queue** — stop when the last song in the current queue finishes.
+- **Accent color.** Settings → Appearance → Accent follows the current cover (Dynamic) or uses a swatch or custom color you pick; black-and-white covers get a light neutral accent instead of a random hue.
+- **Full Player background.** Settings → Full Player Background controls the reactive album-art backdrop: on/off, speed (0.2×–2×), blur passes, warp intensity, audio reactivity and saturation, with a live preview.
+- **Motion.** Settings → Appearance → Motion sets the motion speed (Slow, Normal, Fast or a 0.5–2× multiplier, where below 1× runs faster) and has a single Animations switch. With Animations off, transitions are instant and the Full Player backdrop becomes a static blurred cover.
+- **Interface.** Settings → Interface switches the sidebar between Slim, Normal and Wide and toggles explicit `E` badges and track numbers; the window remembers its size and position between launches.
+- **Sleep timer.** Click the moon button beside the volume (or in the Full Player) to stop after a set time (1–480 minutes, presets 5m–1h), a number of songs (1–100, optionally counting only songs you heard at least 90% of), or the end of the queue. Timers can wait for the current song to finish, fade out over 5–20 seconds and then **Pause**, **Sleep** or **Shut down**; the player bar shows the countdown or songs left, and defaults for new timers are in Settings → Playback → Sleep timer defaults.
 
-In every mode you can finish the current song instead of cutting it off, fade
-the volume out over 5–20 seconds, and choose **Pause**, **Sleep** or
-**Shut down** as the action. The fade restores your original volume if you
-cancel, pause or change track before it ends.
+> **Sleep and Shut down really affect Windows.** They require a press-and-hold on Start, then show a full-screen 10-second countdown that Esc or closing the app cancels. Save your work first.
 
-Sleep and Shut down require a short press-and-hold on Start, then show a
-full-screen 10-second countdown with Cancel and Esc. When it reaches zero,
-Windows really sleeps or shuts down — save your work first. Closing the app
-during the countdown cancels it.
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Space` | Play / pause |
+| `/` | Focus search |
+| `M` | Mute / unmute |
+| `L` | Like the current song |
+| `Q` | Open the Queue tab in the Now Playing panel |
+| `F` | Open the Full Player (while a song is loaded) |
+| `F11` | Toggle full screen |
+| `Ctrl + ←` / `Ctrl + →` | Previous / next track |
+| `Ctrl + ↑` / `Ctrl + ↓` | Volume up / down |
+| `Esc` | Close a menu, dialog, volume popover or the Full Player |
+| Media keys | Play / pause, next, previous, stop |
+
+Shortcuts other than `Esc`, `F11` and the Windows media keys are ignored while typing in a text box. `L` and `F` do nothing when no song is loaded.
 
 ## Screenshots
 
-<p align="center">
-  <img src="docs/screenshots/explore.jpg" width="49%" alt="Explore charts, moods and genres">
-  <img src="docs/screenshots/search.jpg" width="49%" alt="Search results">
-</p>
-<p align="center">
-  <img src="docs/screenshots/playlist.jpg" width="49%" alt="Playlist page and now-playing panel">
-  <img src="docs/screenshots/player.jpg" width="49%" alt="Full player with synced lyrics">
-</p>
-<p align="center">
-  <img src="docs/screenshots/settings.jpg" width="74%" alt="Settings and Discord Rich Presence">
-</p>
+The Home screen is at the top of this page. A few more views:
 
-## Download
+| | |
+| --- | --- |
+| <img src="docs/screenshots/library.jpg" width="100%" alt="Library page with liked songs, playlists, albums and artists"> | <img src="docs/screenshots/playlist.jpg" width="100%" alt="Midnight Drive playlist with Local only and Downloaded badges"> |
+| Library keeps liked songs, playlists, albums, artists and history together. | A local playlist with Local only and Downloaded badges. |
+| <img src="docs/screenshots/artist.jpg" width="100%" alt="Radiohead artist page with Latest release and Top Songs"> | <img src="docs/screenshots/stats.jpg" width="100%" alt="Listening stats dashboard for the last 30 days"> |
+| Artist pages show Latest release, Top Songs and the full catalog behind See all. | Listening stats built from plays recorded on this PC. |
+| <img src="docs/screenshots/player.jpg" width="100%" alt="Full Player with synced lyrics beside the album cover"> | <img src="docs/screenshots/player-cover.jpg" width="100%" alt="Full Player with the panel hidden and the cover centered over the warped backdrop"> |
+| Full Player with synced lyrics beside the cover. | The same Full Player with the panel hidden and the cover centered over the backdrop. |
 
-The easiest way to install Just Beat is the Windows installer:
+## Privacy and your files
 
-1. Download `Just-Beat-Setup-1.0.2.exe` from the
-   [latest release](https://github.com/Nas1-Goreng/JustBeat/releases/latest).
-2. Run it and choose an install folder, or keep the default.
-3. Launch Just Beat from the desktop shortcut or Start menu.
+- **On this PC.** Library, playlists, history and settings are in `%APPDATA%\Just Beat\library.json`; downloads go to `%USERPROFILE%\Music\Just Beat` by default (changeable in Settings → Downloads & storage). Artwork and song caches and offline covers live under `%APPDATA%\Just Beat`, and the app's local server listens only on `127.0.0.1` on a random port.
+- **YouTube and Google.** Browsing, search, streams, downloads and artwork contact YouTube Music and Google; artwork goes through a proxy that only fetches from allowlisted YouTube and Google image hosts. Streams and downloads are resolved by the bundled `yt-dlp.exe`.
+- **Lyrics.** Lyrics are requested from LRCLIB (`lrclib.net`), falling back to YouTube Music when LRCLIB has no match.
+- **GitHub.** Packaged builds check GitHub Releases for updates shortly after launch and when you click **Check for Updates** in Settings → About; an update is downloaded only after you choose to, and then installs when you restart from the update pill or quit the app. Update checks do nothing in a development build.
+- **Discord.** Only contacted when you connect it in Settings (OAuth, API, gateway and image CDN). If you pick the app logo as a Discord image or a track has no cover, the app asks Discord to show the Just Beat logo hosted on `raw.githubusercontent.com`.
+- **Sessions and uninstalling.** A YouTube Music session (`account.bin`) or Discord session (`discord.bin`) is stored encrypted with Windows DPAPI and deleted when you sign out or log out. The uninstaller asks whether to delete `%APPDATA%\Just Beat` and `%LOCALAPPDATA%\Just Beat`; **No** keeps them for a reinstall, while downloads in `Music\Just Beat` are never removed.
+- **No telemetry.** The app has no analytics and sends nothing to the developer. There is no background account sync; writes reach YouTube Music only when you make them.
 
-The installer is per-user by default, so it does not need administrator rights.
-It creates Desktop and Start menu shortcuts and includes the full GPL-3.0
-license text. Windows SmartScreen may warn because the build is unsigned —
-choose **More info → Run anyway**.
+## Limitations and troubleshooting
 
-Just Beat updates itself from GitHub Releases. It checks after launch and shows
-an update pill in the top bar when a new version is available. Review the notes,
-download it in the background, then restart from the same pill to install.
-Settings → About also has a manual **Check for Updates** button.
-
-If you prefer a portable build, the legacy `Just-Beat-Desktop-Windows.zip` is
-still available on the
-[v1.0.0 release](https://github.com/Nas1-Goreng/JustBeat/releases/tag/v1.0.0),
-but it is no longer maintained and will not receive updates.
-
-**Coming from the portable zip?** Install the `.exe` once, then delete the
-extracted `Just Beat-Desktop-Windows` folder. Your library, settings and
-downloads live in `%APPDATA%\Just Beat` and `Music\Just Beat`, so they are kept.
-
-**Requirements:** Windows 10 or 11 (64-bit), an internet connection for
-streaming and live YouTube Music data, and around 500 MB of free space for the
-installed app (plus room for downloads).
-
-If no build is listed yet, you can [run it from source](#build-from-source).
-Release notes are in [CHANGELOG.md](CHANGELOG.md).
+- **Not affiliated with YouTube or Google.** Content availability depends on your region and on YouTube Music. Uploads, podcasts, private or members-only playback, Spotify import, Last.fm scrobbling, casting and Android Auto are not included.
+- **"Could not resolve stream" or playback stops working.** The bundled yt-dlp may be out of date after a YouTube change; replace `resources\yt-dlp.exe` in the install folder with the latest `yt-dlp.exe` from the [yt-dlp releases](https://github.com/yt-dlp/yt-dlp/releases) and keep the file name. Reinstalling the app is not needed.
+- **No lyrics or plain lyrics only.** Lyrics need a match on LRCLIB or YouTube Music; unsynced lyrics are shown as plain text and never auto-scroll.
+- **18+ songs do not play.** They need an account signed in and **Allow age-restricted content (18+)** on in Settings → Playback; without both, YouTube blocks them for anonymous requests.
+- **Backups do not cover everything.** YouTube Music and Discord logins, downloaded audio and caches are not in a backup; sign in again and re-download songs on a new PC.
+- **Discord issues.** Presence uses an unofficial user session at your own risk; sign-in needs local port 3000 free, and Discord's Activity Privacy setting must allow activities. If your account status does not change, log out and connect again.
+- **Other playback errors.** Click an error notification to open stream diagnostics; a failed track is retried before it is skipped. Downloads that fail because of temporary YouTube limits are retried automatically.
 
 ## Build from source
+
+You need Windows 10 or 11 (64-bit), npm and Node.js 22.12 or newer (Node 22 is required for packaging; newer Node versions work for development).
 
 ```powershell
 git clone https://github.com/Nas1-Goreng/JustBeat.git
@@ -194,42 +137,14 @@ npm install
 npm start
 ```
 
-Build the Windows installer with `npm run build:win`; publishing needs
-`GH_TOKEN` and runs with `npm run release:win`.
-Node.js 22.12 or newer is required. The Windows build uses the bundled
-`tools/yt-dlp.exe`.
-See the [development guide](DEVELOPMENT.md) for the project layout, API, probes
-and release steps.
+`npm run build:win` builds the NSIS installer into `dist/` using the bundled `tools/yt-dlp.exe`. `npm run release:win` publishes it to GitHub Releases and needs a `GH_TOKEN` with write access to the repository. The [development guide](DEVELOPMENT.md) covers the project layout, API, probes and release steps; shipped user help is in [README.txt](README.txt).
 
-## Good to know
+## What's new
 
-- **Your files:** settings and library live in `%APPDATA%\Just Beat`; downloads
-  go to `%USERPROFILE%\Music\Just Beat` by default (changeable in Settings).
-  Deleting the app folder does not delete your downloads.
-- **Accounts are optional:** signed out, likes and playlists stay on this PC.
-  Sign in and enable "More content" to read and edit your YouTube Music account.
-  Sessions are encrypted with Windows DPAPI (`safeStorage`).
-- **No telemetry:** the app talks to YouTube Music, LRCLIB, and Discord only when
-  you connect it. Nothing is sent to the developer.
-- **Playback is powered by yt-dlp:** if YouTube changes something, replace
-  `resources\yt-dlp.exe` with the latest official release.
-- **Not included:** uploads, podcast UI, Spotify import, Last.fm scrobbling,
-  casting, Android Auto, and private/members-only playback.
-- **Not affiliated with YouTube or Google.** Content availability depends on
-  your region and YouTube Music.
+**v1.0.5** added the redesigned Full Player with synced lyrics beside the cover and a reactive warped backdrop, new Settings pages (Full Player Background, Lyrics, Interface and Sleep timer defaults) plus Motion controls in Appearance, download concurrency from 1 to 10, and a slimmer package (about 11 MB smaller installer, about 68 MB smaller installed app) with faster startup. Full notes for every 1.0.5 change are in [CHANGELOG.md](CHANGELOG.md).
 
-## Credits
+## Credits and license
 
-Built with
-[Electron](https://www.electronjs.org/), [youtubei.js](https://github.com/LuanRT/YouTube.js),
-[yt-dlp](https://github.com/yt-dlp/yt-dlp) and [LRCLIB](https://lrclib.net/).
-Icons are Material Symbols Rounded (Apache-2.0) with the Coolicons 5.5.0 set
-(MIT) kept as a backup. Discord support uses
-[@xhayper/discord-rpc](https://github.com/xhayper/discord-rpc) and
-[ws](https://github.com/websockets/ws). Full credits are in
-[README.txt](README.txt).
+Built with [Electron](https://www.electronjs.org/), [youtubei.js](https://github.com/LuanRT/YouTube.js), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [LRCLIB](https://lrclib.net/), Kawarp (`@kawarp/core`, Full Player background), [@xhayper/discord-rpc](https://github.com/xhayper/discord-rpc) and [ws](https://github.com/websockets/ws). Icons are Material Symbols Rounded (Apache-2.0), with the Coolicons 5.5.0 set (MIT) kept as a backup. Full credits are in [README.txt](README.txt).
 
-## License
-
-[GPL-3.0](LICENSE). Just Beat is free software; you can redistribute it and/or
-modify it under the terms of the GNU General Public License.
+Just Beat is free software under the [GPL-3.0 license](LICENSE); you can redistribute it and/or modify it under those terms. Not affiliated with YouTube or Google.

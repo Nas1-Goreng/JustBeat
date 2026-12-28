@@ -3,14 +3,18 @@
 // Throwaway probe: packaged Settings row must show "Off" at limit 0 and restore.
 
 const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
-const exe = path.join(__dirname, '..', 'dist', 'Just Beat-Desktop-Windows', 'Just Beat.exe');
+const exe = process.env.JB_EXE || path.join(__dirname, '..', 'dist', 'win-unpacked', 'Just Beat.exe');
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'jb-packaged-ui-'));
 const port = 9337;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const child = spawn(exe, [`--remote-debugging-port=${port}`], {
+const child = spawn(exe, [`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`], {
   cwd: path.dirname(exe),
+  env: { ...process.env, APPDATA: profile },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 let stderr = '';
@@ -83,8 +87,11 @@ async function main() {
 
   try {
     const off = await evaluate(`(async () => {
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       document.querySelector('.nav-item[data-nav="settings"]').click();
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      for (let i = 0; i < 60 && !document.querySelector('.settings-launch-card[data-page="storage"]'); i += 1) await wait(100);
+      document.querySelector('.settings-launch-card[data-page="storage"]')?.click();
+      for (let i = 0; i < 60 && !document.querySelector('[data-key="songCacheLimit"]'); i += 1) await wait(100);
       const select = document.querySelector('[data-key="songCacheLimit"]');
       select.value = '0';
       select.dispatchEvent(new Event('change', { bubbles: true }));

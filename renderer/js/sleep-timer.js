@@ -93,6 +93,25 @@ function audioIsPlaying() {
   return Boolean(audio) && !audio.paused && !audio.ended;
 }
 
+// Seconds of wall-clock playback left on the current track, or 0 when the
+// duration is unknown (live/stream before metadata).
+function currentTrackRemainingSeconds(audio = player.audio) {
+  const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+  if (!total) return 0;
+  const position = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  const rate = Number.isFinite(audio.playbackRate) && audio.playbackRate > 0 ? audio.playbackRate : 1;
+  return Math.max(0, (total - position) / rate);
+}
+
+// The queue ends after the current entry. A detached current track (removed
+// from the queue while playing) is followed by the entry at `index`, so only
+// `index >= queue.length` counts as the end for it.
+function queueEndReached() {
+  const { queue, index, detachedCurrent } = state.player;
+  if (!queue.length) return true;
+  return detachedCurrent ? index >= queue.length : index >= queue.length - 1;
+}
+
 function clearTick() {
   if (!session) return;
   clearInterval(session.tickTimer);
@@ -145,7 +164,7 @@ function finishPlayback() {
   startPowerCountdown();
 }
 
-function startFadeOrFinish() {
+function startFadeOrFinish(preemptive = '') {
   if (!session || session.finishing) return;
   if (session.phase === 'power-countdown') return;
   const audio = player.audio;
@@ -157,18 +176,22 @@ function startFadeOrFinish() {
     finishPlayback();
     return;
   }
+  // Compress the fade into the time left on the current track so a track that
+  // ends sooner than the configured fade (Finish current song, the final counted
+  // track, the last queue entry, or a timer that expires near the end) still
+  // fades all the way down instead of cutting off partway. Stop half a second
+  // early so the player pauses before the queue advances.
   let seconds = configured;
-  if (session.phase === 'waiting') {
-    // If the timer hit 0 inside the last few seconds, compress the fade into
-    // the time that is actually left instead of barely dipping the volume.
-    const total = Number.isFinite(audio.duration) ? audio.duration : 0;
-    const remaining = total > 0 ? total - (audio.currentTime || 0) : configured;
-    seconds = Math.max(1, Math.min(configured, remaining - 0.5));
+  const remaining = currentTrackRemainingSeconds(audio);
+  if (remaining > 0) {
+    const compress = Math.round((remaining - 0.5) * 100) / 100;
+    seconds = Math.max(1, Math.min(configured, compress));
   }
   session.baseVolume = baseVolume;
   session.fadeSeconds = seconds;
   session.volumeRestorePending = true;
   session.phase = 'fading';
+  session.preemptiveFade = preemptive;
   session.fadeStartedAt = Date.now();
   session.lastFadeStep = null;
   log('Fading out', `(${seconds}s)`);
@@ -188,6 +211,27 @@ function applyFade() {
   }
   player.setFadeVolume(next);
   if (ratio >= 1) finishPlayback();
+}
+
+function cancelQueueEndFadeIfExtended() {
+  if (
+    !session ||
+    session.phase !== 'fading' ||
+    session.preemptiveFade !== 'queue-end' ||
+    session.config.mode !== 'queue-end' ||
+    queueEndReached()
+  ) {
+    return false;
+  }
+  restoreFadeVolume(session);
+  session.phase = 'active';
+  session.preemptiveFade = '';
+  session.fadeStartedAt = 0;
+  session.fadeSeconds = 0;
+  session.lastFadeStep = null;
+  log('Queue extended. Cancelled fade. Restoring volume.');
+  emitChanged();
+  return true;
 }
 
 function startPowerCountdown() {
@@ -241,7 +285,7 @@ function firePowerAction() {
     });
 }
 
-function beginStop(reason = '') {
+function beginStop(reason = '', preemptive = '') {
   if (!session || session.phase !== 'active') return;
   log('Trigger hit', reason ? `(${reason})` : '');
   if (session.config.mode === 'time' && session.config.waitForTrackEnd && audioIsPlaying()) {
@@ -250,7 +294,7 @@ function beginStop(reason = '') {
     emitChanged();
     return;
   }
-  startFadeOrFinish();
+  startFadeOrFinish(preemptive);
 }
 
 function decrementTrack() {
@@ -273,7 +317,7 @@ function checkTrackProgress(time, duration) {
   session.qualifiedId = current.id;
 }
 
-function maybeStartWaitFade(duration, time) {
+function maybeStartWaitFade() {
   if (!session || session.phase !== 'waiting') return;
   const audio = player.audio;
   if (audio.paused || audio.ended) {
@@ -281,11 +325,39 @@ function maybeStartWaitFade(duration, time) {
     return;
   }
   if (!session.config.fadeOut) return;
-  const total = duration || audio.duration || 0;
-  const position = time || audio.currentTime || 0;
-  if (total > 0 && total - position <= session.config.fadeOutSeconds) {
+  const remaining = currentTrackRemainingSeconds(audio);
+  if (remaining > 0 && remaining <= session.config.fadeOutSeconds) {
     startFadeOrFinish();
   }
+}
+
+function currentTrackWillCount() {
+  const current = player.getCurrent();
+  if (!current?.id || session.pendingTrackId !== current.id) return false;
+  if (session.config.countSkipped || session.qualifiedId === current.id) return true;
+  const audio = player.audio;
+  const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+  const position = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  return total > 0 && position / total >= 0.9;
+}
+
+// Tracks and End of queue stop on a track boundary, so the fade has to begin
+// on the final track before it ends; waiting for `ended` leaves nothing to
+// fade. Queue-End is re-checked every tick and cancelled if the queue grows.
+function maybeStartPreemptiveFade() {
+  if (!session || session.phase !== 'active' || !session.config.fadeOut) return;
+  const mode = session.config.mode;
+  if (mode !== 'queue-end' && mode !== 'tracks') return;
+  const audio = player.audio;
+  if (audio.paused || audio.ended) return;
+  if (mode === 'queue-end') {
+    if (!queueEndReached()) return;
+  } else if (session.tracksLeft !== 1 || !currentTrackWillCount()) {
+    return;
+  }
+  const remaining = currentTrackRemainingSeconds(audio);
+  if (!remaining || remaining > session.config.fadeOutSeconds) return;
+  beginStop(mode, mode);
 }
 
 // The primary pre-emptive stop. timeupdate fires before `ended`, so pausing at
@@ -316,11 +388,13 @@ function tick() {
   if (session.phase === 'active') {
     if (session.config.mode === 'time' && now >= session.endsAt) {
       beginStop('time');
+    } else {
+      maybeStartPreemptiveFade();
     }
   } else if (session.phase === 'waiting') {
     if (!maybeStopAtNearEnd()) maybeStartWaitFade();
   } else if (session.phase === 'fading') {
-    if (!maybeStopAtNearEnd()) applyFade();
+    if (!cancelQueueEndFadeIfExtended() && !maybeStopAtNearEnd()) applyFade();
   } else if (session.phase === 'power-countdown') {
     const remaining = Math.max(0, Math.ceil((session.powerEndsAt - now) / 1000));
     if (remaining !== session.powerSeconds) {
@@ -442,6 +516,7 @@ export function startSleepTimer(input = {}) {
     pendingTrackId: player.getCurrent()?.id || '',
     baseVolume: player.getVolume(),
     volumeRestorePending: false,
+    preemptiveFade: '',
     powerSeconds: 0,
     powerEndsAt: 0,
     fadeStartedAt: 0,
@@ -498,11 +573,17 @@ on('player:time', ({ time, duration }) => {
     // last timeupdate must not let that track advance into the next one.
     if (session.config.mode === 'time' && Date.now() >= session.endsAt) {
       beginStop('time');
+    } else {
+      maybeStartPreemptiveFade();
     }
     return;
   }
   if (maybeStopAtNearEnd(duration, time)) return;
-  maybeStartWaitFade(duration, time);
+  maybeStartWaitFade();
+});
+
+on('queue:update', () => {
+  cancelQueueEndFadeIfExtended();
 });
 
 on('player:update', () => {
@@ -552,8 +633,7 @@ player.addTrackEndGuard(() => {
   if (session.phase !== 'active') return false;
 
   if (session.config.mode === 'queue-end') {
-    const { queue, index } = state.player;
-    if (!queue.length || index >= queue.length - 1) {
+    if (queueEndReached()) {
       beginStop('queue-end');
       return true;
     }

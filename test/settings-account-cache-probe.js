@@ -134,7 +134,7 @@ async function main() {
       busy: false,
       encryption: { available: true, reason: '' },
     };
-    const html = views.viewSettings();
+    const html = views.viewSettings({ page: 'account' });
     const doc = new DOMParser().parseFromString(html, 'text/html');
     return {
       note: doc.querySelector('.account-note')?.textContent?.replace(/\\s+/g, ' ').trim() || '',
@@ -153,7 +153,7 @@ async function main() {
     const views = await import('/js/views.js');
     const read = (limit) => {
       state.settings.imageCacheLimit = limit;
-      const html = views.viewSettings();
+      const html = views.viewSettings({ page: 'storage' });
       const doc = new DOMParser().parseFromString(html, 'text/html');
       const select = doc.querySelector('select[data-key="imageCacheLimit"]');
       const selected = select?.querySelector('option[selected]');

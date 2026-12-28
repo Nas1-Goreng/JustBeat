@@ -1,17 +1,23 @@
 'use strict';
 
-// Throwaway CDP probe: exercises the Settings song-cache row end to end.
+// Throwaway CDP probe: exercises the Settings song-cache row end to end in a
+// temp profile. Never launch without --user-data-dir: Electron on Windows
+// ignores an APPDATA env override and would use the real profile.
 
 const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const electron = path.join(__dirname, '..', 'node_modules', 'electron', 'dist', 'electron.exe');
 const appDir = path.join(__dirname, '..');
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'jb-audio-ui-'));
 const port = 9335;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const child = spawn(electron, [appDir, `--remote-debugging-port=${port}`], {
+const child = spawn(electron, ['.', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`], {
   cwd: appDir,
+  env: { ...process.env, APPDATA: profile },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 let stderr = '';
@@ -88,8 +94,12 @@ async function main() {
   })`);
 
   const initial = await evaluate(`(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     document.querySelector('.nav-item[data-nav="settings"]').click();
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    for (let i = 0; i < 60 && !document.querySelector('#view .settings-launch-card[data-page="storage"]'); i += 1) await wait(50);
+    document.querySelector('#view .settings-launch-card[data-page="storage"]')?.click();
+    for (let i = 0; i < 60 && !document.querySelector('#audioCacheUsage'); i += 1) await wait(50);
+    await wait(500);
     return {
       usage: document.querySelector('#audioCacheUsage')?.textContent || '',
       select: document.querySelector('[data-key="songCacheLimit"]')?.value || '',
@@ -158,4 +168,9 @@ main()
       // Already gone.
     }
     await sleep(800);
+    try {
+      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 });
+    } catch {
+      // Electron may still hold a file for a moment.
+    }
   });

@@ -866,6 +866,168 @@ async function stopApp() {
     String(hidden.restored)
   );
 
+  console.log('--- pre-emptive fade in End of queue and Tracks modes ---');
+  const preFade = JSON.parse(
+    await cdp.evaluate(`(async () => {
+      const st = await import('/js/sleep-timer.js');
+      const state = (await import('/js/state.js')).state;
+      const player = await import('/js/player.js');
+      const audio = player.audio;
+      st.cancelSleepTimer();
+      let fakePaused = false;
+      let fakeEnded = false;
+      let fakeTime = 96;
+      Object.defineProperty(audio, 'paused', { configurable: true, get: () => fakePaused });
+      Object.defineProperty(audio, 'ended', { configurable: true, get: () => fakeEnded });
+      Object.defineProperty(audio, 'duration', { configurable: true, get: () => 100 });
+      Object.defineProperty(audio, 'currentTime', { configurable: true, get: () => fakeTime });
+      const logs = [];
+      const originalLog = console.log;
+      console.log = (...args) => {
+        const line = args.join(' ');
+        if (line.startsWith('[SleepTimer]')) logs.push(line);
+        originalLog.apply(console, args);
+      };
+      const trackA = { id: 'aaaaaaaaaaa', title: 'A', artist: 'X', duration: 100 };
+      const trackB = { id: 'bbbbbbbbbbb', title: 'B', artist: 'X', duration: 100 };
+      const trackC = { id: 'ccccccccccc', title: 'C', artist: 'X', duration: 100 };
+      const setup = (queue, index) => {
+        st.cancelSleepTimer();
+        logs.length = 0;
+        fakePaused = false;
+        fakeEnded = false;
+        fakeTime = 96;
+        state.player.queue = queue;
+        state.player.index = index;
+        state.player.current = queue[index];
+        state.player.detachedCurrent = false;
+        state.player.repeat = 'off';
+        player.setVolume(0.8, false);
+      };
+
+      setup([trackA, trackB], 1);
+      st.startSleepTimer({
+        mode: 'queue-end', action: 'pause', fadeOut: true, fadeOutSeconds: 5, countSkipped: true,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 850));
+      const queueMid = { phase: st.getSleepSnapshot().phase, volume: player.getVolume() };
+      fakeTime = 99.6;
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      const queueEnd = {
+        mid: queueMid,
+        active: st.getSleepSnapshot().active,
+        volume: player.getVolume(),
+        index: state.player.index,
+        current: state.player.current?.id || '',
+        queueLength: state.player.queue.length,
+        logs: logs.slice(),
+      };
+
+      setup([trackA, trackB], 1);
+      st.startSleepTimer({
+        mode: 'queue-end', action: 'pause', fadeOut: true, fadeOutSeconds: 5, countSkipped: true,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 850));
+      player.addToQueue(trackC);
+      const extend = {
+        phase: st.getSleepSnapshot().phase,
+        active: st.getSleepSnapshot().active,
+        volume: player.getVolume(),
+        queueLength: state.player.queue.length,
+        logs: logs.slice(),
+      };
+      st.cancelSleepTimer();
+
+      setup([trackA, trackB], 0);
+      st.startSleepTimer({
+        mode: 'tracks', tracks: 1, action: 'pause', waitForTrackEnd: true,
+        fadeOut: true, fadeOutSeconds: 5, countSkipped: true,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 850));
+      const tracksMid = { phase: st.getSleepSnapshot().phase, volume: player.getVolume() };
+      fakeTime = 99.6;
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      const tracksEnd = {
+        mid: tracksMid,
+        active: st.getSleepSnapshot().active,
+        volume: player.getVolume(),
+        index: state.player.index,
+        current: state.player.current?.id || '',
+        logs: logs.slice(),
+      };
+
+      st.cancelSleepTimer();
+      console.log = originalLog;
+      delete audio.paused;
+      delete audio.ended;
+      delete audio.duration;
+      delete audio.currentTime;
+      state.player.queue = [];
+      state.player.index = 0;
+      state.player.current = null;
+      state.player.detachedCurrent = false;
+      player.setVolume(1, false);
+      return JSON.stringify({ queueEnd, extend, tracksEnd });
+    })()`)
+  );
+  console.log('pre-fade', preFade);
+  assertEqual('queue-end pre-fade enters fading', preFade.queueEnd.mid.phase, 'fading');
+  assert(
+    'queue-end pre-fade lowers volume',
+    preFade.queueEnd.mid.volume < 0.79 && preFade.queueEnd.mid.volume > 0,
+    String(preFade.queueEnd.mid.volume)
+  );
+  assert(
+    'queue-end pre-fade pauses at the end without advancing',
+    preFade.queueEnd.active === false &&
+      preFade.queueEnd.index === 1 &&
+      preFade.queueEnd.current === 'bbbbbbbbbbb' &&
+      preFade.queueEnd.queueLength === 2,
+    JSON.stringify(preFade.queueEnd)
+  );
+  assert(
+    'queue-end pre-fade restores volume',
+    Math.abs(preFade.queueEnd.volume - 0.8) < 0.001,
+    String(preFade.queueEnd.volume)
+  );
+  assert(
+    'queue-end pre-fade logs fade and completion',
+    preFade.queueEnd.logs.some((line) => line.startsWith('[SleepTimer] Fading out')) &&
+      preFade.queueEnd.logs.includes('[SleepTimer] Fade complete. Restoring volume.'),
+    preFade.queueEnd.logs.join(' | ')
+  );
+  assert(
+    'adding a song cancels the queue-end fade and restores volume',
+    preFade.extend.phase === 'active' &&
+      preFade.extend.active === true &&
+      preFade.extend.queueLength === 3 &&
+      Math.abs(preFade.extend.volume - 0.8) < 0.001,
+    JSON.stringify(preFade.extend)
+  );
+  assert(
+    'queue extension logs the cancelled fade',
+    preFade.extend.logs.includes('[SleepTimer] Queue extended. Cancelled fade. Restoring volume.'),
+    preFade.extend.logs.join(' | ')
+  );
+  assertEqual('tracks pre-fade enters fading', preFade.tracksEnd.mid.phase, 'fading');
+  assert(
+    'tracks pre-fade lowers volume',
+    preFade.tracksEnd.mid.volume < 0.79 && preFade.tracksEnd.mid.volume > 0,
+    String(preFade.tracksEnd.mid.volume)
+  );
+  assert(
+    'tracks pre-fade pauses at the final track without advancing',
+    preFade.tracksEnd.active === false &&
+      preFade.tracksEnd.index === 0 &&
+      preFade.tracksEnd.current === 'aaaaaaaaaaa',
+    JSON.stringify(preFade.tracksEnd)
+  );
+  assert(
+    'tracks pre-fade restores volume',
+    Math.abs(preFade.tracksEnd.volume - 0.8) < 0.001,
+    String(preFade.tracksEnd.volume)
+  );
+
   // Final audit: only mock lines were logged for the entire run.
   assert('no real OS power command was logged', !mainLog.includes('[system-power] Executed'));
   console.log('mock log lines:', mainLog.split(/\r?\n/).filter((line) => line.includes('Mock System Power')).length);

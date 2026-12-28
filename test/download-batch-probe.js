@@ -69,6 +69,7 @@ async function main() {
   const downloads = new DownloadManager(store, () => path.join(dir, 'downloads'), () => '', {
     startDownload: stub.startDownload,
     cancelDownload: () => true,
+    startStaggerMs: 0,
   });
 
   const handle = await startServer({

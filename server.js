@@ -8,6 +8,7 @@ const { PassThrough, Readable, Transform } = require('stream');
 const { pipeline } = require('stream/promises');
 
 const music = require('./lib/ytmusic');
+const quickpicks = require('./lib/quickpicks');
 const lyrics = require('./lib/lyrics');
 const ytdlp = require('./lib/ytdlp');
 const account = require('./lib/account');
@@ -16,16 +17,19 @@ const { AudioCache } = require('./lib/audiocache');
 const { isAllowedImageUrl } = require('./lib/imagefetch');
 const { guardBodyStream } = require('./lib/bodyguard');
 const covers = require('./lib/covers');
+const {
+  DEFAULT_SETTINGS,
+  EQ_PRESET_NAMES,
+  normalizeListenedSeconds,
+  sanitizeTrackMetadata,
+} = require('./lib/store');
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 function memo(ttlMs) {
   const cache = new Map();
-  const read = async (key, factory) => {
-    const hit = cache.get(key);
-    if (hit && Date.now() - hit.at < ttlMs) return hit.value;
-    const value = await factory();
+  const write = (key, value) => {
     cache.set(key, { value, at: Date.now() });
     if (cache.size > 300) {
       const oldest = [...cache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
@@ -33,16 +37,28 @@ function memo(ttlMs) {
     }
     return value;
   };
+  const read = async (key, factory) => {
+    const hit = cache.get(key);
+    if (hit && Date.now() - hit.at < ttlMs) return hit.value;
+    const value = await factory();
+    return write(key, value);
+  };
   read.clear = () => cache.clear();
   read.delete = (key) => cache.delete(key);
+  read.set = write;
   return read;
 }
 
-const homeCache = memo(5 * 60 * 1000);
+// Home's browse payload is cached per local calendar day (the route keys it by
+// dayKey) so Quick picks refresh every morning without refetching during the day.
+const homeCache = memo(24 * 60 * 60 * 1000);
 const searchCache = memo(5 * 60 * 1000);
 const pageCache = memo(30 * 60 * 1000);
+const releaseTracksCache = memo(30 * 60 * 1000);
+const artistReleasesCache = memo(30 * 60 * 1000);
 const lyricsCache = memo(24 * 60 * 60 * 1000);
 const radioCache = memo(60 * 60 * 1000);
+const quickPickRadioCache = memo(24 * 60 * 60 * 1000);
 const trackCache = memo(24 * 60 * 60 * 1000);
 const accountPlaylistCache = memo(5 * 60 * 1000);
 const accountHistoryCache = memo(60 * 1000);
@@ -57,6 +73,7 @@ const MAX_PREFETCH_REPLAY_BYTES = 24 * 1024 * 1024;
 const PREFETCH_ATTACH_WAIT_MS = 12000;
 const MAX_WARM_RESOLVES = 2;
 const VIDEO_ID = /^[a-zA-Z0-9_-]{11}$/;
+const HISTORY_ENTRY_ID = /^[A-Za-z0-9_-]{6,64}$/;
 const isVideoId = (value) => VIDEO_ID.test(String(value || ''));
 const SIDEBAR_SYSTEM_PLAYLISTS = new Set(['LM', 'SE', 'WL']);
 const streamFailures = new Map();
@@ -94,6 +111,260 @@ function logError(...args) {
   } catch {
     // A closed stdout pipe must not take down the app or block the request.
   }
+}
+
+function patchNumber(value, min, max, fallback, integer = false) {
+  let number;
+  if (typeof value === 'number') number = value;
+  else if (typeof value === 'string' && value.trim() !== '') number = Number(value);
+  else return fallback;
+  if (!Number.isFinite(number)) return fallback;
+  const clamped = Math.min(max, Math.max(min, number));
+  return integer ? Math.round(clamped) : clamped;
+}
+
+function patchNullableNumber(value, min, max) {
+  let number;
+  if (typeof value === 'number') number = value;
+  else if (typeof value === 'string' && value.trim() !== '') number = Number(value);
+  else return null;
+  if (!Number.isFinite(number)) return null;
+  return Math.min(max, Math.max(min, number));
+}
+
+function patchChoice(value, allowed, fallback) {
+  if (typeof value !== 'string') return fallback;
+  const text = value.trim().toLowerCase();
+  return allowed.includes(text) ? text : fallback;
+}
+
+// EQ preset names are displayed with their shipped casing ("Bass boost"), so
+// choices that are not all lower-case need a case-insensitive canonical match.
+function patchCanonicalChoice(value, allowed, fallback) {
+  if (typeof value !== 'string') return fallback;
+  const text = value.trim().toLowerCase();
+  return allowed.find((choice) => choice.toLowerCase() === text) || fallback;
+}
+
+// Strict coercion for the expanded settings: accept real booleans (and 0/1 or
+// "true"/"false" from hand-built clients) but treat null, empty strings and
+// arbitrary text as invalid so they fall back to the shipped default.
+function patchBoolean(value, fallback) {
+  if (typeof value === 'boolean') return value;
+  if (value === 1 || value === 0) return value === 1;
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase();
+    if (text === 'true' || text === '1') return true;
+    if (text === 'false' || text === '0') return false;
+  }
+  return fallback;
+}
+
+const SETTINGS_HEX_COLOR = /^#[0-9a-f]{6}$/i;
+const SETTINGS_BOOLEAN_KEYS = [
+  'useLoginForBrowse',
+  'songsOnly',
+  'allowAgeRestricted',
+  'discordRpcEnabled',
+  'discordShowPaused',
+  'kawarpReactive',
+  'lyricsAutoFollow',
+  'sleepDefaultWaitTrackEnd',
+  'sleepDefaultCountSkipped',
+  'showExplicitBadge',
+  'showTrackNumbers',
+];
+const DISCORD_SETTING_CHOICES = {
+  discordPresenceStatus: ['online', 'idle', 'dnd', 'streaming'],
+  discordDetailsSource: ['song', 'artist', 'album'],
+  discordStateSource: ['artist', 'song', 'album'],
+  discordLargeTextSource: ['album', 'song', 'artist'],
+  discordLargeImage: ['album', 'app'],
+  discordSmallImage: ['playpause', 'artist'],
+};
+
+// PATCH /api/settings accepts partial updates. Only shipped settings keys are
+// copied (unknown and prototype keys are dropped) and every value is coerced
+// with the same fallback/clamp rules as the settings UI, so an invalid request
+// can never write arbitrary data to library.json or feed a malformed value to
+// the live caches, player or EQ.
+function sanitizeSettingsPatch(input) {
+  const patch = {};
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return patch;
+  const has = (key, target = input) => Object.prototype.hasOwnProperty.call(target, key);
+  const defaults = DEFAULT_SETTINGS;
+
+  if (has('accent')) patch.accent = patchChoice(input.accent, ['dynamic', 'custom'], defaults.accent);
+  if (has('customAccent')) {
+    const value = typeof input.customAccent === 'string' ? input.customAccent.trim().toLowerCase() : '';
+    patch.customAccent = SETTINGS_HEX_COLOR.test(value) ? value : defaults.customAccent;
+  }
+  if (has('quality')) {
+    patch.quality = patchChoice(input.quality, ['high', 'normal', 'saver'], defaults.quality);
+  }
+  if (has('downloadDir')) {
+    patch.downloadDir =
+      typeof input.downloadDir === 'string' && !input.downloadDir.includes('\0')
+        ? input.downloadDir.slice(0, 4096)
+        : defaults.downloadDir;
+  }
+  if (has('volume')) patch.volume = patchNumber(input.volume, 0, 1, defaults.volume);
+  if (has('muted')) patch.muted = patchBoolean(input.muted, defaults.muted);
+  if (has('normalize')) patch.normalize = patchBoolean(input.normalize, defaults.normalize);
+  if (has('playbackRate')) {
+    patch.playbackRate = patchNumber(input.playbackRate, 0.5, 3, defaults.playbackRate);
+  }
+  if (has('eq')) {
+    const eq = input.eq;
+    if (eq && typeof eq === 'object' && !Array.isArray(eq)) {
+      const eqPatch = {};
+      if (has('enabled', eq)) eqPatch.enabled = patchBoolean(eq.enabled, defaults.eq.enabled);
+      if (has('preset', eq)) {
+        eqPatch.preset = patchCanonicalChoice(eq.preset, EQ_PRESET_NAMES, defaults.eq.preset);
+      }
+      if (has('preamp', eq)) eqPatch.preamp = patchNumber(eq.preamp, -12, 12, defaults.eq.preamp);
+      if (has('gains', eq)) {
+        eqPatch.gains =
+          Array.isArray(eq.gains) && eq.gains.length === 10
+            ? eq.gains.map((value, index) => patchNumber(value, -12, 12, defaults.eq.gains[index]))
+            : defaults.eq.gains.slice();
+      }
+      if (Object.keys(eqPatch).length > 0) patch.eq = eqPatch;
+    }
+  }
+  if (has('animations')) patch.animations = patchBoolean(input.animations, defaults.animations);
+  if (has('lyricsPanel')) patch.lyricsPanel = patchBoolean(input.lyricsPanel, defaults.lyricsPanel);
+  if (has('imageCacheLimit')) {
+    patch.imageCacheLimit = patchNumber(
+      input.imageCacheLimit,
+      0,
+      102400,
+      defaults.imageCacheLimit,
+      true
+    );
+  }
+  if (has('songCacheLimit')) {
+    patch.songCacheLimit = patchNumber(
+      input.songCacheLimit,
+      -1,
+      1024000,
+      defaults.songCacheLimit,
+      true
+    );
+  }
+  for (const key of SETTINGS_BOOLEAN_KEYS) {
+    if (has(key)) patch[key] = patchBoolean(input[key], defaults[key]);
+  }
+  if (has('discordActivityType')) {
+    const raw = input.discordActivityType;
+    const type =
+      typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && raw.trim() !== ''
+          ? Number(raw)
+          : NaN;
+    patch.discordActivityType = [0, 2, 3, 5].includes(type) ? type : defaults.discordActivityType;
+  }
+  for (const [key, allowed] of Object.entries(DISCORD_SETTING_CHOICES)) {
+    if (has(key)) patch[key] = patchChoice(input[key], allowed, defaults[key]);
+  }
+  if (has('kawarpAnimationSpeed')) {
+    patch.kawarpAnimationSpeed = patchNumber(
+      input.kawarpAnimationSpeed,
+      0.2,
+      2,
+      defaults.kawarpAnimationSpeed
+    );
+  }
+  if (has('kawarpBlurPasses')) {
+    patch.kawarpBlurPasses = patchNumber(
+      input.kawarpBlurPasses,
+      4,
+      14,
+      defaults.kawarpBlurPasses,
+      true
+    );
+  }
+  if (has('kawarpWarpIntensity')) {
+    patch.kawarpWarpIntensity = patchNumber(
+      input.kawarpWarpIntensity,
+      0,
+      1.2,
+      defaults.kawarpWarpIntensity
+    );
+  }
+  if (has('kawarpAudioReactivity')) {
+    patch.kawarpAudioReactivity = patchNumber(
+      input.kawarpAudioReactivity,
+      0,
+      1,
+      defaults.kawarpAudioReactivity
+    );
+  }
+  if (has('kawarpSaturation')) {
+    patch.kawarpSaturation = patchNumber(
+      input.kawarpSaturation,
+      1,
+      2,
+      defaults.kawarpSaturation
+    );
+  }
+  if (has('lyricsFontSize')) {
+    patch.lyricsFontSize = patchChoice(
+      input.lyricsFontSize,
+      ['small', 'medium', 'large'],
+      defaults.lyricsFontSize
+    );
+  }
+  if (has('lyricsFontSizeCustom')) {
+    patch.lyricsFontSizeCustom = patchNullableNumber(input.lyricsFontSizeCustom, 12, 28);
+  }
+  if (has('lyricsLineSpacing')) {
+    patch.lyricsLineSpacing = patchChoice(
+      input.lyricsLineSpacing,
+      ['compact', 'normal', 'relaxed'],
+      defaults.lyricsLineSpacing
+    );
+  }
+  if (has('lyricsLineSpacingCustom')) {
+    patch.lyricsLineSpacingCustom = patchNullableNumber(input.lyricsLineSpacingCustom, 1, 2.2);
+  }
+  if (has('sleepDefaultFadeSeconds')) {
+    patch.sleepDefaultFadeSeconds = patchNumber(
+      input.sleepDefaultFadeSeconds,
+      5,
+      20,
+      defaults.sleepDefaultFadeSeconds,
+      true
+    );
+  }
+  if (has('sleepDefaultAction')) {
+    patch.sleepDefaultAction = patchChoice(
+      input.sleepDefaultAction,
+      ['pause', 'sleep', 'shutdown'],
+      defaults.sleepDefaultAction
+    );
+  }
+  if (has('motionSpeed')) {
+    patch.motionSpeed = patchNumber(input.motionSpeed, 0.5, 2, defaults.motionSpeed);
+  }
+  if (has('downloadMaxConcurrent')) {
+    patch.downloadMaxConcurrent = patchNumber(
+      input.downloadMaxConcurrent,
+      1,
+      10,
+      defaults.downloadMaxConcurrent,
+      true
+    );
+  }
+  if (has('sidebarWidth')) {
+    patch.sidebarWidth = patchChoice(
+      input.sidebarWidth,
+      ['slim', 'normal', 'wide'],
+      defaults.sidebarWidth
+    );
+  }
+  return patch;
 }
 
 // The API server runs inside Electron, but the browser preview (and probes)
@@ -274,6 +545,13 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
   // kept stale ES modules in the browser after UI edits (and would survive a
   // fixed-port preview); the ETag still makes the recheck a cheap 304.
   app.use(express.static(path.join(__dirname, 'renderer'), { maxAge: 0, index: 'index.html' }));
+  // The renderer loads @kawarp/core as native ESM from the package's dist
+  // folder. There is no bundler, so the files are served next to the renderer
+  // assets instead of copied into renderer/.
+  app.use(
+    '/vendor/kawarp',
+    express.static(path.join(__dirname, 'node_modules', '@kawarp', 'core', 'dist'), { maxAge: 0 })
+  );
 
   // A disposable disk copy of the account playlist list so the sidebar can
   // paint before the network answers. It contains display metadata only.
@@ -354,7 +632,10 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
     homeCache.clear();
     searchCache.clear();
     pageCache.clear();
+    releaseTracksCache.clear();
+    artistReleasesCache.clear();
     radioCache.clear();
+    quickPickRadioCache.clear();
     accountPlaylistCache.clear();
     accountHistoryCache.clear();
     accountLikedCache.clear();
@@ -1239,18 +1520,61 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
   app.get(
     '/api/home',
     route(async (req, res) => {
-      const base = await homeCache(browseKey('home'), () => music.home([]));
+      const now = new Date();
+      const day = quickpicks.dayKey(now);
       const songsOnly = store.data.settings.songsOnly === true;
+      const history = Array.isArray(store.data.history) ? store.data.history : [];
+      const seeds = quickpicks.selectRadioSeeds(history, day, quickpicks.RADIO_SEED_LIMIT, {
+        now,
+        songsOnly,
+      });
+      const [base, radioResults] = await Promise.all([
+        homeCache(`${browseKey('home')}:${day}`, () => music.home([])),
+        Promise.all(
+          seeds.map(async (seed) => {
+            try {
+              const tracks = await quickPickRadioCache(`${day}:${seed.id}`, () => music.radio(seed.id));
+              return { seed, tracks: Array.isArray(tracks) ? tracks : [] };
+            } catch (error) {
+              logError('[home] Quick picks radio unavailable:', error?.message || error);
+              return { seed, tracks: [] };
+            }
+          })
+        ),
+      ]);
+      const quick = quickpicks.buildDailyQuickPicks({
+        day,
+        history,
+        home: base,
+        radioResults,
+        songsOnly,
+        now,
+      });
       const home = songsOnly ? hideVideoItems(base) : base;
-      const jumpBack = (store.data.history || [])
+      // History is newest-first. Keep the latest play of each song (so a replay
+      // moves that song back to the left) and never repeat a song in Jump back in.
+      const seenJumpBackIds = new Set();
+      const jumpBack = history
         .filter((track) => isVideoId(track?.id) && (!songsOnly || track.type !== 'video'))
+        .filter((track) => {
+          if (seenJumpBackIds.has(track.id)) return false;
+          seenJumpBackIds.add(track.id);
+          return true;
+        })
         .slice(0, 10)
         .map((track) => ({
           ...track,
           type: 'song',
           subtitle: track.artist,
         }));
-      res.json({ ...home, jumpBack });
+      res.json({
+        ...home,
+        greeting: music.greetingForHour(now),
+        quickPicks: quick.picks,
+        quickPicksDay: quick.day,
+        quickPicksPersonalized: quick.personalized,
+        jumpBack,
+      });
     })
   );
 
@@ -1289,10 +1613,12 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
       const query = String(req.query.q || '').trim();
       if (!query) return res.json({ query: '', top: null, songs: [], albums: [], artists: [], playlists: [], videos: [], all: [] });
       const songsOnly = store.data.settings.songsOnly === true;
-      const data = await searchCache(
-        `${browseKey(query.toLowerCase())}${songsOnly ? ':songs' : ''}`,
-        () => music.search(query, { songsOnly })
-      );
+      const cacheKey = `${browseKey(query.toLowerCase())}${songsOnly ? ':songs' : ''}`;
+      const data = await searchCache(cacheKey, () => music.search(query, { songsOnly }));
+      // A degraded merge (general search failed) can still be missing the rows
+      // that only the general request returns. Never let it stick in the memo:
+      // the next search retries and can succeed after signing in again.
+      if (data && data.__degraded) searchCache.delete(cacheKey);
       res.json(data);
     })
   );
@@ -1314,6 +1640,14 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
   );
 
   app.get(
+    '/api/release/:id/tracks',
+    route(async (req, res) => {
+      const data = await releaseTracksCache(req.params.id, () => music.releaseTracks(req.params.id));
+      res.json(data);
+    })
+  );
+
+  app.get(
     '/api/playlist/:id',
     route(async (req, res) => {
       const data = await pageCache(browseKey(`playlist:${req.params.id}`), () => music.playlist(req.params.id));
@@ -1329,6 +1663,33 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
     route(async (req, res) => {
       const data = await pageCache(browseKey(`artist:${req.params.id}`), () => music.artist(req.params.id));
       res.json(data);
+    })
+  );
+
+  // Release lists span the artist page plus each "See all" page and its
+  // continuations. The 30-minute memo holds the page state so `retry=failed`
+  // can refetch only the pages that failed and replace the cached result.
+  app.get(
+    '/api/artist/:id/releases',
+    route(async (req, res) => {
+      const id = String(req.params.id || '').trim();
+      if (!id) return res.status(400).json({ error: 'Invalid artist id' });
+      const key = id;
+      const retryFailed = String(req.query.retry || '').toLowerCase() === 'failed';
+      let entry = await artistReleasesCache(key, async () => {
+        const data = await music.artistReleases(id);
+        return { data, state: data?.__state || null };
+      });
+      if (
+        retryFailed &&
+        entry &&
+        Array.isArray(entry.data?.failedPages) &&
+        entry.data.failedPages.length
+      ) {
+        const data = await music.artistReleases(id, { retry: 'failed', state: entry.state });
+        entry = artistReleasesCache.set(key, { data, state: data?.__state || null });
+      }
+      res.json(entry.data);
     })
   );
 
@@ -1850,12 +2211,60 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
     })
   );
 
-  app.post('/api/history', (req, res) => {
-    const track = req.body?.track;
-    if (!isVideoId(track?.id)) return res.status(400).json({ error: 'Invalid track' });
-    store.addHistory(track);
-    if (req.body.seconds) store.addSeconds(Number(req.body.seconds));
-    res.json({ ok: true });
+  // Source is decided on the server from the same checks /api/local and the
+  // audio cache use. A stream that becomes fully cached during playback, or a
+  // partial stream, is honestly counted as on_this_pc: the complete file did
+  // not exist when the play started.
+  async function detectHistorySource(id) {
+    try {
+      if (downloads.localPath(id)) return 'offline_downloads';
+      const quality = store.data.settings.quality || 'high';
+      if (await audioCache.has(id, quality)) return 'cached_streams';
+    } catch {
+      return 'on_this_pc';
+    }
+    return 'on_this_pc';
+  }
+
+  app.post(
+    '/api/history',
+    route(async (req, res) => {
+      const track = req.body?.track;
+      if (!isVideoId(track?.id)) {
+        res.status(400).json({ error: 'Invalid track' });
+        return;
+      }
+      const source = await detectHistorySource(track.id);
+      const entry = store.addHistory(track, { entryId: req.body?.entryId, source });
+      if (req.body?.seconds) store.addSeconds(Number(req.body.seconds));
+      res.json({
+        ok: true,
+        entryId: entry.entryId,
+        playedAt: entry.playedAt,
+        source: entry.source,
+        metadata: sanitizeTrackMetadata(entry),
+      });
+    })
+  );
+
+  app.patch('/api/history/:entryId', (req, res) => {
+    const entryId = String(req.params.entryId || '');
+    if (!HISTORY_ENTRY_ID.test(entryId)) {
+      res.status(404).json({ error: 'History entry not found' });
+      return;
+    }
+    const existing = store.data.history.find((entry) => entry.entryId === entryId);
+    if (!existing) {
+      res.status(404).json({ error: 'History entry not found' });
+      return;
+    }
+    const listenedSeconds = normalizeListenedSeconds(req.body?.listenedSeconds);
+    if (listenedSeconds === null) {
+      res.status(400).json({ error: 'Invalid listenedSeconds' });
+      return;
+    }
+    const entry = store.updateHistoryEntry(entryId, { listenedSeconds });
+    res.json({ ok: true, entryId, listenedSeconds: entry.listenedSeconds, source: entry.source });
   });
 
   app.post('/api/stats', (req, res) => {
@@ -2834,40 +3243,14 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
   app.patch(
     '/api/settings',
     route(async (req, res) => {
-      const patch = req.body || {};
-      if (Object.prototype.hasOwnProperty.call(patch, 'useLoginForBrowse')) {
-        patch.useLoginForBrowse = Boolean(patch.useLoginForBrowse);
-      }
-      if (Object.prototype.hasOwnProperty.call(patch, 'songsOnly')) {
-        patch.songsOnly = Boolean(patch.songsOnly);
-      }
-      if (Object.prototype.hasOwnProperty.call(patch, 'allowAgeRestricted')) {
-        patch.allowAgeRestricted = Boolean(patch.allowAgeRestricted);
-      }
-      if (Object.prototype.hasOwnProperty.call(patch, 'discordRpcEnabled')) {
-        patch.discordRpcEnabled = Boolean(patch.discordRpcEnabled);
-      }
-      if (Object.prototype.hasOwnProperty.call(patch, 'discordShowPaused')) {
-        patch.discordShowPaused = Boolean(patch.discordShowPaused);
-      }
-      if (Object.prototype.hasOwnProperty.call(patch, 'discordActivityType')) {
-        const type = Number(patch.discordActivityType);
-        patch.discordActivityType = [0, 2, 3, 5].includes(type) ? type : 2;
-      }
-      const discordChoices = {
-        discordPresenceStatus: ['online', 'idle', 'dnd', 'streaming'],
-        discordDetailsSource: ['song', 'artist', 'album'],
-        discordStateSource: ['artist', 'song', 'album'],
-        discordLargeTextSource: ['album', 'song', 'artist'],
-        discordLargeImage: ['album', 'app'],
-        discordSmallImage: ['playpause', 'artist'],
-      };
-      for (const [key, allowed] of Object.entries(discordChoices)) {
-        if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
-        const value = String(patch[key] || '').trim().toLowerCase();
-        patch[key] = allowed.includes(value) ? value : allowed[0];
-      }
+      const patch = sanitizeSettingsPatch(req.body);
       const settings = store.patchSettings(patch);
+      if (
+        Object.prototype.hasOwnProperty.call(patch, 'downloadMaxConcurrent') &&
+        typeof downloads.setMaxConcurrent === 'function'
+      ) {
+        downloads.setMaxConcurrent(settings.downloadMaxConcurrent);
+      }
       if (Object.prototype.hasOwnProperty.call(patch, 'imageCacheLimit')) {
         await imageCache.setLimit(settings.imageCacheLimit);
       }
@@ -3033,6 +3416,26 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
     res.status(500).json({ error: 'Internal Server Error' });
   });
 
+  // Backup import swaps the whole store; re-align every runtime side effect
+  // with the restored settings (download concurrency, cache limits, auth and
+  // memoized browse/search caches) instead of waiting for the next PATCH.
+  async function syncSettingsFromStore() {
+    const settings = store.data.settings;
+    if (typeof downloads.setMaxConcurrent === 'function') {
+      downloads.setMaxConcurrent(settings.downloadMaxConcurrent);
+    }
+    if (typeof imageCache?.setLimit === 'function') {
+      await imageCache.setLimit(settings.imageCacheLimit);
+    }
+    if (typeof audioCache?.setLimit === 'function') {
+      await audioCache.setLimit(settings.songCacheLimit);
+    }
+    syncMusicAuth();
+    clearBrowseCaches();
+    searchCache.clear();
+    return settings;
+  }
+
   return new Promise((resolve, reject) => {
     const server = app.listen(port, '127.0.0.1', () => {
       const address = server.address();
@@ -3046,6 +3449,7 @@ function startServer({ store, downloads, port = 0, cacheDir = '', coversDir = ''
         clearBrowseCaches,
         clearAccountPlaylistCache,
         syncMusicAuth,
+        syncSettingsFromStore,
       });
     });
     server.on('error', reject);

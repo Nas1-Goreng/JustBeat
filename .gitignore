@@ -102,6 +102,9 @@ audio-cache/
 downloads/
 *.part
 
+# Local backup snapshots (kept on disk only, never versioned or shipped)
+/backup/
+
 # Temporary yt-dlp cookie files. Keep this narrow so a future lib/cookies.js
 # source file is not hidden.
 cookies.txt

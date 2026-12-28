@@ -17,9 +17,12 @@ const {
   safeStorage,
 } = require('electron');
 
-const { autoUpdater } = require('electron-updater');
-
-const { Store, sanitizeSettings } = require('./lib/store');
+const {
+  Store,
+  sanitizeSettings,
+  sanitizeHistory,
+  sanitizeStats,
+} = require('./lib/store');
 const { DownloadManager } = require('./lib/downloads');
 const account = require('./lib/account');
 const discord = require('./lib/discord');
@@ -33,8 +36,17 @@ for (const stream of [process.stdout, process.stderr]) {
   stream?.on('error', () => {});
 }
 
-autoUpdater.autoDownload = false;
-autoUpdater.autoInstallOnAppQuit = true;
+// electron-updater is only needed for update checks/downloads; loading it on
+// demand keeps its dependency tree out of startup before the window is shown.
+let autoUpdater = null;
+function getAutoUpdater() {
+  if (!autoUpdater) {
+    ({ autoUpdater } = require('electron-updater'));
+    autoUpdater.autoDownload = false;
+    autoUpdater.autoInstallOnAppQuit = true;
+  }
+  return autoUpdater;
+}
 
 // Test builds and probes set MOCK_OS_POWER=true (or pass --mock-os-power) so the
 // sleep timer's Sleep/Shutdown actions are logged but never reach the OS.
@@ -43,6 +55,12 @@ const MOCK_OS_POWER =
 if (MOCK_OS_POWER) {
   console.log('[system-power] Mock mode enabled; OS power commands will only be logged.');
 }
+
+// Automated probes cannot drive the native file picker. When this environment
+// variable names a JSON file, app:import-data reads that file instead of
+// opening the dialog but still runs the full validation, sanitize and reload
+// path. No other code path reads it.
+const TEST_IMPORT_PATH = process.env.JB_TEST_IMPORT_PATH || '';
 
 const AUTH_PARTITION = 'persist:ytmusic-auth';
 const LOGIN_URL =
@@ -867,12 +885,29 @@ async function createWindow() {
   mainWindow.setMenuBarVisibility(false);
   if (saved.maximized) mainWindow.maximize();
 
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || input.isAutoRepeat) return;
+    if (input.key !== 'F11' && input.code !== 'F11') return;
+    event.preventDefault();
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.setFullScreen(!mainWindow.isFullScreen());
+  });
+
   mainWindow.once('ready-to-show', () => {
     mainWindow.show();
   });
 
-  mainWindow.on('maximize', () => send('win:state', { maximized: true }));
-  mainWindow.on('unmaximize', () => send('win:state', { maximized: false }));
+  const sendWindowState = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    send('win:state', {
+      maximized: mainWindow.isMaximized(),
+      fullscreen: mainWindow.isFullScreen(),
+    });
+  };
+  mainWindow.on('maximize', sendWindowState);
+  mainWindow.on('unmaximize', sendWindowState);
+  mainWindow.on('enter-full-screen', sendWindowState);
+  mainWindow.on('leave-full-screen', sendWindowState);
   mainWindow.on('resize', saveWindowState);
   mainWindow.on('move', saveWindowState);
   mainWindow.on('close', saveWindowState);
@@ -1001,8 +1036,9 @@ function initAutoUpdater() {
   if (autoUpdaterStarted) return;
   if (process.env.NODE_ENV === 'development' || !app.isPackaged) return;
   autoUpdaterStarted = true;
+  const updater = getAutoUpdater();
 
-  autoUpdater.on('update-available', (info) => {
+  updater.on('update-available', (info) => {
     if (updateState.status === 'downloading' || updateState.status === 'downloaded') return;
     const release = releaseInfo(info);
     Object.assign(updateState, {
@@ -1015,7 +1051,7 @@ function initAutoUpdater() {
     pushUpdateEvent('available', { info: release });
   });
 
-  autoUpdater.on('update-not-available', (info) => {
+  updater.on('update-not-available', (info) => {
     if (updateState.status === 'downloading' || updateState.status === 'downloaded') return;
     updateState.status = 'none';
     updateState.version = String(info?.version || '');
@@ -1024,7 +1060,7 @@ function initAutoUpdater() {
     pushUpdateEvent('none', { version: updateState.version });
   });
 
-  autoUpdater.on('download-progress', (progress) => {
+  updater.on('download-progress', (progress) => {
     if (updateState.status === 'downloaded') return;
     const percent = Math.max(0, Math.min(100, Math.floor(Number(progress?.percent) || 0)));
     updateState.status = 'downloading';
@@ -1039,7 +1075,7 @@ function initAutoUpdater() {
     });
   });
 
-  autoUpdater.on('update-downloaded', (info) => {
+  updater.on('update-downloaded', (info) => {
     const release = releaseInfo(info);
     updateState.status = 'downloaded';
     updateState.version = release.version || updateState.version;
@@ -1048,7 +1084,7 @@ function initAutoUpdater() {
     pushUpdateEvent('downloaded', { info: { version: updateState.version } });
   });
 
-  autoUpdater.on('error', (error) => {
+  updater.on('error', (error) => {
     if (updateState.status === 'downloaded') return;
     const message = error?.message || String(error);
     const wasDownloading = updateState.status === 'downloading';
@@ -1059,7 +1095,7 @@ function initAutoUpdater() {
     pushUpdateEvent('error', { message, downloading: wasDownloading });
   });
 
-  autoUpdater.checkForUpdates().catch((error) => {
+  updater.checkForUpdates().catch((error) => {
     console.warn('[updates] Could not check for updates:', error?.message || String(error));
   });
 }
@@ -1089,6 +1125,7 @@ ipcMain.on('win:maximize', () => {
 ipcMain.on('win:close', () => mainWindow?.close());
 
 ipcMain.handle('win:isMaximized', () => mainWindow?.isMaximized() ?? false);
+ipcMain.handle('win:isFullScreen', () => mainWindow?.isFullScreen() ?? false);
 
 ipcMain.handle('dialog:chooseFolder', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
@@ -1166,16 +1203,22 @@ ipcMain.handle('app:export-data', async () => {
 
 ipcMain.handle('app:import-data', async () => {
   if (!store) return { success: false, error: 'unavailable' };
-  const result = await dialog.showOpenDialog(mainWindow, {
-    title: 'Import Just Beat backup',
-    filters: [{ name: 'JSON backup', extensions: ['json'] }],
-    properties: ['openFile'],
-  });
-  if (result.canceled || !result.filePaths[0]) return { canceled: true };
+  let sourcePath = '';
+  if (TEST_IMPORT_PATH) {
+    sourcePath = TEST_IMPORT_PATH;
+  } else {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Import Just Beat backup',
+      filters: [{ name: 'JSON backup', extensions: ['json'] }],
+      properties: ['openFile'],
+    });
+    if (result.canceled || !result.filePaths[0]) return { canceled: true };
+    sourcePath = result.filePaths[0];
+  }
   let raw = '';
   let data = null;
   try {
-    raw = fs.readFileSync(result.filePaths[0], 'utf8');
+    raw = fs.readFileSync(sourcePath, 'utf8');
     data = JSON.parse(raw);
     if (
       !data ||
@@ -1190,9 +1233,12 @@ ipcMain.handle('app:import-data', async () => {
     return { success: false, error: 'invalid' };
   }
   try {
-    // Normalize settings before they reach library.json. Unknown keys, wrong
-    // types and out-of-range values fall back to shipped defaults.
+    // Normalize settings, stats and listening history before they reach
+    // library.json. Unknown settings keys, wrong types and out-of-range values
+    // fall back to defaults; history keeps real legacy dates/timing only.
     data.settings = sanitizeSettings(data.settings);
+    data.history = sanitizeHistory(data.history);
+    data.stats = sanitizeStats(data.stats);
     fs.mkdirSync(path.dirname(store.file), { recursive: true });
     const tmp = `${store.file}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
@@ -1200,6 +1246,10 @@ ipcMain.handle('app:import-data', async () => {
     // Swap the in-memory store before its pending debounced save can write the
     // old library over the restored file.
     store.reload();
+    if (global.downloads?.syncSettings) global.downloads.syncSettings();
+    // Cache limits, auth-aware browsing and memoized caches must follow the
+    // restored settings immediately, not only on the next PATCH.
+    if (serverHandle?.syncSettingsFromStore) await serverHandle.syncSettingsFromStore();
     return { success: true };
   } catch (error) {
     console.warn('[backup] Import failed:', error.message);
@@ -1213,7 +1263,7 @@ ipcMain.handle('updates:check', async () => {
     return { ok: false, dev: true, version: app.getVersion() };
   }
   try {
-    const result = await autoUpdater.checkForUpdates();
+    const result = await getAutoUpdater().checkForUpdates();
     return {
       ok: true,
       available: Boolean(result?.isUpdateAvailable),
@@ -1239,7 +1289,7 @@ ipcMain.handle('app:start-update-download', async () => {
   updateState.error = '';
   updateProgressKey = -1;
   pushUpdateEvent('progress', { percent: 0 });
-  autoUpdater.downloadUpdate().catch((error) => {
+  getAutoUpdater().downloadUpdate().catch((error) => {
     console.warn('[updates] Download failed:', error?.message || String(error));
   });
   return { ok: true, status: 'downloading' };
@@ -1247,7 +1297,7 @@ ipcMain.handle('app:start-update-download', async () => {
 ipcMain.handle('app:install-update', () => {
   if (process.env.NODE_ENV === 'development' || !app.isPackaged) return false;
   if (updateState.status !== 'downloaded') return false;
-  setImmediate(() => autoUpdater.quitAndInstall(false, true));
+  setImmediate(() => getAutoUpdater().quitAndInstall(false, true));
   return true;
 });
 ipcMain.handle('account:status', () => accountStatus());
@@ -1293,6 +1343,7 @@ ipcMain.handle('app:paths', () => ({
   userData: app.getPath('userData'),
   music: app.getPath('music'),
   downloadDir: store?.data?.settings?.downloadDir || '',
+  testImportPath: TEST_IMPORT_PATH,
 }));
 
 app.on('second-instance', () => {
